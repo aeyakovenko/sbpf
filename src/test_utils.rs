@@ -404,7 +404,10 @@ macro_rules! test_interpreter_and_jit {
             let $mode = &mut $crate::vm::ExecutionMode::Interpreted;
             $run
         };
-        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+        #[cfg(any(
+            all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+            feature = "lean-jit"
+        ))]
         {
             context_object.remaining = original_budget;
             #[allow(unused_mut)]

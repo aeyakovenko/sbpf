@@ -49,31 +49,15 @@ pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 24;
 pub const MAX_START_PADDING_LENGTH: usize = 256;
 
 impl<C: ContextObject> Executable<C> {
-    /// JIT compile the executable
-    ///
-    /// This function does not ensure fully sequentially consistent execution ordering between calls
-    /// to it and related calls such as [`Self::get_compiled_program`] or
-    /// [`Self::take_compiled_program`].
-    ///
-    /// This means that there can be some non-trivial interactions in ordering between calls to this
-    /// function and a `get_compiled_program`: concurrent calls to `get_compiled_program` will
-    /// return the previous compiled program or `None` for the duration of the compilation process
-    /// and is only guaranteed to start returning the newly compiled `JitProgram` after this
-    /// function returns.
-    pub fn jit_compile(&self) -> Result<(), crate::error::EbpfError> {
+    /// Compile using the legacy `solana-sbpf` x86-64 JIT backend.
+    pub(crate) fn jit_compile_legacy(&self) -> Result<JitProgram, crate::error::EbpfError> {
         let jit = JitCompiler::<C>::new(self)?;
-        let compiled = std::sync::Arc::new(jit.compile()?);
-        let mut guard = self
-            .compiled_program
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(compiled);
-        Ok(())
+        jit.compile()
     }
 }
 
 impl JitProgram {
-    pub(crate) fn invoke<C: ContextObject>(
+    pub(crate) fn invoke_legacy<C: ContextObject>(
         &self,
         _config: &Config,
         vm: &mut EbpfVm<C>,

@@ -1,0 +1,29 @@
+name: lean-svm-jit Compatibility Suite (x86_64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  sbpf-compat-x86_64:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [lean, lean-lazy, agave]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full solana-sbpf compatibility suite (SBPF_JIT_BACKEND=${{ matrix.backend }})
+        env:
+          SBPF_JIT_BACKEND: ${{ matrix.backend }}
+        run: |
+          cargo test --release
+      - name: Run apples-to-apples 10x1MiB & 10x165B unaligned Direct Mapping benchmark
+        if: matrix.backend == 'lean'
+        run: |
+          cargo test --release --test bench_direct_mapping_10x1mb -- --nocapture
+      - name: Verify benchmarks compile cleanly
+        run: |
+          cargo check --benches

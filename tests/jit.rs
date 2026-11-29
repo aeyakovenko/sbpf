@@ -1,5 +1,5 @@
 #![allow(clippy::literal_string_with_formatting_args)]
-#![cfg(all(test, target_arch = "x86_64", not(target_os = "windows")))]
+#![cfg(all(test, feature = "jit", target_arch = "x86_64", not(target_os = "windows")))]
 
 use byteorder::{ByteOrder, LittleEndian};
 use solana_sbpf::{
@@ -53,7 +53,7 @@ fn test_code_length_estimate() {
                 ..Config::default()
             };
             let executable = create_mockup_executable(config, &prog[0..0]);
-            Executable::<TestContextObject>::jit_compile(&executable).unwrap();
+            Executable::<TestContextObject>::jit_compile_agave(&executable).unwrap();
             executable
                 .get_compiled_program()
                 .as_ref()
@@ -77,7 +77,7 @@ fn test_code_length_estimate() {
             ..Config::default()
         };
         let executable = create_mockup_executable(config, &prog);
-        Executable::<TestContextObject>::jit_compile(&executable).unwrap();
+        Executable::<TestContextObject>::jit_compile_agave(&executable).unwrap();
         *machine_code_length = (executable
             .get_compiled_program()
             .as_ref()
@@ -139,7 +139,7 @@ fn test_code_length_estimate() {
                 ..Config::default()
             };
             let executable = create_mockup_executable(config, &prog);
-            let result = Executable::<TestContextObject>::jit_compile(&executable);
+            let result = Executable::<TestContextObject>::jit_compile_agave(&executable);
             if let Err(err) = result {
                 assert!(matches!(err, EbpfError::UnsupportedInstruction));
                 continue;

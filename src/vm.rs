@@ -441,40 +441,68 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             match *mode {
                 ExecutionMode::Interpreted => {}
 
-                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                #[cfg(any(
+                    all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+                    feature = "lean-jit"
+                ))]
                 ExecutionMode::PreferJit => {
                     if let Some(compiled_program) = executable.get_compiled_program() {
                         *mode = ExecutionMode::Jit;
-                        break 'execute compiled_program.invoke(
+                        #[cfg(feature = "lean-jit")]
+                        if let Some(lean) = compiled_program.as_lean() {
+                            break 'execute lean.invoke(executable, self, self.registers);
+                        }
+                        #[cfg(all(
+                            feature = "jit",
+                            not(target_os = "windows"),
+                            target_arch = "x86_64"
+                        ))]
+                        break 'execute compiled_program.invoke_legacy(
                             executable.get_config(),
                             self,
                             self.registers,
                         );
                     }
                 }
-                #[cfg(not(all(
-                    feature = "jit",
-                    not(target_os = "windows"),
-                    target_arch = "x86_64"
+                #[cfg(not(any(
+                    all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+                    feature = "lean-jit"
                 )))]
                 ExecutionMode::PreferJit => {}
 
-                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                #[cfg(any(
+                    all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+                    feature = "lean-jit"
+                ))]
                 ExecutionMode::Jit => {
                     let Some(compiled_program) = executable.get_compiled_program() else {
                         return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
                     };
                     *mode = ExecutionMode::Jit;
-                    break 'execute compiled_program.invoke(
+                    #[cfg(feature = "lean-jit")]
+                    if let Some(lean) = compiled_program.as_lean() {
+                        break 'execute lean.invoke(executable, self, self.registers);
+                    }
+                    #[cfg(all(
+                        feature = "jit",
+                        not(target_os = "windows"),
+                        target_arch = "x86_64"
+                    ))]
+                    break 'execute compiled_program.invoke_legacy(
                         executable.get_config(),
                         self,
                         self.registers,
                     );
+                    #[cfg(not(all(
+                        feature = "jit",
+                        not(target_os = "windows"),
+                        target_arch = "x86_64"
+                    )))]
+                    return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
                 }
-                #[cfg(not(all(
-                    feature = "jit",
-                    not(target_os = "windows"),
-                    target_arch = "x86_64"
+                #[cfg(not(any(
+                    all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+                    feature = "lean-jit"
                 )))]
                 ExecutionMode::Jit => return (0, ProgramResult::Err(EbpfError::JitNotCompiled)),
             }

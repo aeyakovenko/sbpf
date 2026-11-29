@@ -376,49 +376,92 @@ impl UnsealedJitProgram {
         text_section[used..code_size].fill(0xcc);
         text_section.truncate(used);
         Ok(JitProgram {
-            pc_section: pc_section.protect(),
-            text_section: text_section.protect(),
+            inner: JitProgramInner::Legacy {
+                pc_section: pc_section.protect(),
+                text_section: text_section.protect(),
+            },
         })
     }
 }
 
+enum JitProgramInner {
+    Legacy {
+        /// Offset to each BPF instruction's machine code within `text_section`.
+        pc_section: Mapping<Read>,
+        /// The executable machine code.
+        text_section: Mapping<ReadExecute>,
+    },
+    #[cfg(feature = "lean-jit")]
+    Lean(crate::lean_jit::LeanJitProgram),
+}
+
 /// A ready-to-execute JIT program.
 ///
-/// See [`UnsealedJitProgram::seal`].
+/// See [`UnsealedJitProgram::seal`] and [`crate::lean_jit::LeanJitProgram`].
 pub struct JitProgram {
-    /// Offset to each BPF instruction's machine code within `text_section`.
-    pc_section: Mapping<Read>,
-    /// The executable machine code.
-    text_section: Mapping<ReadExecute>,
+    inner: JitProgramInner,
 }
 
 impl JitProgram {
+    /// Wrap a compiled `lean-svm-jit` program as a [`JitProgram`].
+    #[cfg(feature = "lean-jit")]
+    pub(crate) fn from_lean(program: crate::lean_jit::LeanJitProgram) -> Self {
+        Self {
+            inner: JitProgramInner::Lean(program),
+        }
+    }
+
+    /// Borrow the underlying `lean-svm-jit` program if compiled with the `lean-jit` backend.
+    #[cfg(feature = "lean-jit")]
+    pub(crate) fn as_lean(&self) -> Option<&crate::lean_jit::LeanJitProgram> {
+        match &self.inner {
+            JitProgramInner::Lean(program) => Some(program),
+            JitProgramInner::Legacy { .. } => None,
+        }
+    }
+
     /// Offset in `text_section` for each BPF instruction.
     #[inline]
     pub fn pc_section(&self) -> &[u32] {
-        unsafe {
-            // SAFETY: u32 has the same invariants as u8
-            let (&[], out, &[]) = self.pc_section.align_to() else {
-                unreachable!("pc_section can't be unaligned to u32");
-            };
-            out
+        match &self.inner {
+            JitProgramInner::Legacy { pc_section, .. } => unsafe {
+                // SAFETY: u32 has the same invariants as u8
+                let (&[], out, &[]) = pc_section.align_to() else {
+                    unreachable!("pc_section can't be unaligned to u32");
+                };
+                out
+            },
+            #[cfg(feature = "lean-jit")]
+            JitProgramInner::Lean(_) => &[],
         }
     }
 
     /// The executable machine code.
     #[inline]
     pub fn text_section(&self) -> &[u8] {
-        &self.text_section
+        match &self.inner {
+            JitProgramInner::Legacy { text_section, .. } => text_section,
+            #[cfg(feature = "lean-jit")]
+            JitProgramInner::Lean(program) => program.machine_code_bytes(),
+        }
     }
 
     /// The length of the host machinecode in bytes
     pub fn machine_code_length(&self) -> usize {
-        self.text_section().len()
+        match &self.inner {
+            JitProgramInner::Legacy { text_section, .. } => text_section.len(),
+            #[cfg(feature = "lean-jit")]
+            JitProgramInner::Lean(program) => program.machine_code_length(),
+        }
     }
 
     /// The total pooled allocation size retained by the compiled program.
     pub fn mem_size(&self) -> usize {
-        self.text_section.mapped_len()
+        match &self.inner {
+            JitProgramInner::Legacy { text_section, .. } => text_section.mapped_len(),
+            #[cfg(feature = "lean-jit")]
+            JitProgramInner::Lean(program) => program.mem_size(),
+        }
     }
 }
 

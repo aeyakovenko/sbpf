@@ -27,6 +27,7 @@ byteorder = "1.2"
 combine = "3.8.1"
 gdbstub = { version = "0.6.2", optional = true }
 hash32 = "0.3.1"
+lean-svm-jit = { git = "https://github.com/aeyakovenko/lean-svm-jit", branch = "main", default-features = false, optional = true }
 log = "0.4.2"
 rand = { version = "0.8.5", features = ["small_rng"] }
 rustc-demangle = "0.1"
@@ -41,9 +42,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 libc = { version = "0.2" }
 
 [features]
-default = ["jit"]
+default = ["jit", "lean-jit"]
 jit = []
 jit-enable-host-stack-frames = ["jit"]
+lean-jit = ["dep:lean-svm-jit"]
 fuzzer-not-safe-for-production = ["arbitrary"]
 tracer = []
 debugger = ["dep:gdbstub"]

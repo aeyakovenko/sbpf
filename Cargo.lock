@@ -336,6 +336,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "078e285eafdfb6c4b434e0d31e8cfcb5115b651496faca5749b88fafd4f23bfd"
 
 [[package]]
+name = "lean-svm-jit"
+version = "0.1.0"
+source = "git+https://github.com/aeyakovenko/lean-svm-jit?branch=main#f5c9c817a477c7977bf226f8e8e2aab123d1e897"
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,6 +671,7 @@ dependencies = [
  "gdbstub",
  "hash32",
  "json",
+ "lean-svm-jit",
  "libc",
  "log",
  "qualifier_attr",

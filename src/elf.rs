@@ -428,6 +428,85 @@ impl<C: ContextObject> Executable<C> {
         guard.take()
     }
 
+    /// JIT compile the executable.
+    ///
+    /// When the `lean-jit` feature is enabled (default in this fork), backend selection is
+    /// controlled by `SBPF_JIT_BACKEND`:
+    /// - `lean` (default): `lean-svm-jit` verified eager x86-64 JIT
+    /// - `lean-lazy`: `lean-svm-jit` verified on-the-fly lazy basic-block JIT
+    /// - `agave`: stock `solana-sbpf` x86-64 JIT (`src/jit.rs`)
+    #[cfg(any(
+        all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
+        feature = "lean-jit"
+    ))]
+    pub fn jit_compile(&self) -> Result<(), EbpfError> {
+        #[cfg(feature = "lean-jit")]
+        {
+            match crate::lean_jit::active_backend() {
+                crate::lean_jit::JitBackend::Lean => return self.jit_compile_lean(),
+                crate::lean_jit::JitBackend::LeanLazy => return self.jit_compile_lean_lazy(),
+                crate::lean_jit::JitBackend::Agave => {
+                    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                    {
+                        return self.jit_compile_agave();
+                    }
+                    #[cfg(not(all(
+                        feature = "jit",
+                        not(target_os = "windows"),
+                        target_arch = "x86_64"
+                    )))]
+                    {
+                        return self.jit_compile_lean();
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "lean-jit"))]
+        {
+            self.jit_compile_agave()
+        }
+    }
+
+    /// Explicitly JIT compile using the `lean-svm-jit` eager x86-64 backend.
+    #[cfg(feature = "lean-jit")]
+    pub fn jit_compile_lean(&self) -> Result<(), EbpfError> {
+        let compiled = Arc::new(JitProgram::from_lean(
+            crate::lean_jit::LeanJitProgram::compile(self, false)?,
+        ));
+        let mut guard = self
+            .compiled_program
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(compiled);
+        Ok(())
+    }
+
+    /// Explicitly JIT compile using the `lean-svm-jit` lazy on-the-fly basic-block backend.
+    #[cfg(feature = "lean-jit")]
+    pub fn jit_compile_lean_lazy(&self) -> Result<(), EbpfError> {
+        let compiled = Arc::new(JitProgram::from_lean(
+            crate::lean_jit::LeanJitProgram::compile(self, true)?,
+        ));
+        let mut guard = self
+            .compiled_program
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(compiled);
+        Ok(())
+    }
+
+    /// Explicitly JIT compile using the stock `solana-sbpf` (`src/jit.rs`) x86-64 backend.
+    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+    pub fn jit_compile_agave(&self) -> Result<(), EbpfError> {
+        let compiled = Arc::new(self.jit_compile_legacy()?);
+        let mut guard = self
+            .compiled_program
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(compiled);
+        Ok(())
+    }
+
     /// Get the function registry
     pub fn get_function_registry(&self) -> &FunctionRegistry<usize> {
         &self.function_registry
