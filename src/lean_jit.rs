@@ -434,6 +434,11 @@ impl LeanJitProgram {
         self.inner.mem_size()
     }
 
+    /// Number of monotonic lazy batches (`mprotect` seals) compiled so far (0 for eager).
+    pub fn lazy_batch_count(&self) -> usize {
+        self.inner.lazy_batch_count()
+    }
+
     /// Execute the compiled x86-64 program against `vm`, updating `vm.registers`,
     /// `vm.call_depth`, `vm.due_insn_count`, and `vm.program_result`.
     pub(crate) fn invoke<C: ContextObject>(

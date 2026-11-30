@@ -463,6 +463,15 @@ impl JitProgram {
             JitProgramInner::Lean(program) => program.mem_size(),
         }
     }
+
+    /// Number of monotonic lazy batches (`mprotect` seals) compiled so far (0 for eager/legacy).
+    pub fn lazy_batch_count(&self) -> usize {
+        match &self.inner {
+            JitProgramInner::Legacy { .. } => 0,
+            #[cfg(feature = "lean-jit")]
+            JitProgramInner::Lean(program) => program.lazy_batch_count(),
+        }
+    }
 }
 
 impl std::fmt::Debug for JitProgram {

@@ -562,6 +562,13 @@ impl SbpfTxRunner {
             .sum()
     }
 
+    fn total_lazy_batches(&self) -> usize {
+        self.programs
+            .values()
+            .map(|e| e.get_compiled_program().map_or(0, |p| p.lazy_batch_count()))
+            .sum()
+    }
+
     fn post_state_digest(&self, fix: &MainnetFixture) -> [u8; 32] {
         let mut raw = Vec::with_capacity(4096);
         for pk in &fix.all_non_prog_keys {
@@ -908,13 +915,15 @@ fn bench_backend(
     expected_cu: Option<u64>,
     expected_digest: Option<[u8; 32]>,
     warm_iters: usize,
-) -> (u64, [u8; 32], f64, f64, f64, f64, f64, usize) {
+) -> (u64, [u8; 32], f64, f64, f64, f64, f64, f64, usize, usize) {
+    // 1st cold run (process boot / empty slab pools)
     let (mut runner, load_dur, comp_dur) = SbpfTxRunner::new(fix, backend);
     let t_first = Instant::now();
     let cu = runner.execute_tx(fix);
     let first_dur = t_first.elapsed();
     let digest = runner.post_state_digest(fix);
     let code_after_cold = runner.total_code_bytes();
+    let batches_after_cold = runner.total_lazy_batches();
 
     if let Some(exp) = expected_cu {
         assert_eq!(cu, exp, "[{} {}] CU mismatch!", label, backend.name());
@@ -962,15 +971,43 @@ fn bench_backend(
         );
     }
 
+    // Drop the compiled runner so all slabs return to pool, then measure steady-state uncached
+    // cold `jit_compile + 1st_exec` (0 JIT code cache, fresh ELFs each iteration, median of 3).
+    drop(runner);
+    let uncached_iters = if backend == Backend::Interpreted {
+        0
+    } else if cfg!(all(target_arch = "x86_64", unix)) {
+        5
+    } else {
+        1
+    };
+    let mut uncached_jit_ms_samples = Vec::with_capacity(uncached_iters);
+    for _ in 0..uncached_iters {
+        let (mut r, _ld, cd) = SbpfTxRunner::new(fix, backend);
+        let t0 = Instant::now();
+        let c = r.execute_tx(fix);
+        let fd = t0.elapsed();
+        assert_eq!(c, cu);
+        uncached_jit_ms_samples.push((cd + fd).as_secs_f64() * 1e3);
+    }
+    let steady_uncached_ms = if uncached_jit_ms_samples.is_empty() {
+        (comp_dur + first_dur).as_secs_f64() * 1e3
+    } else {
+        uncached_jit_ms_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        uncached_jit_ms_samples[uncached_jit_ms_samples.len() / 2]
+    };
+
     (
         cu,
         digest,
         load_dur.as_secs_f64() * 1e3,
         comp_dur.as_secs_f64() * 1e3,
         first_dur.as_secs_f64() * 1e6,
+        steady_uncached_ms,
         warm_mean_us,
         warm_med_us,
         code_after_warm,
+        batches_after_cold,
     )
 }
 
@@ -1006,7 +1043,7 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
     println!("================================================================================");
 
     // Reference ground truth from Interpreter (1 iter)
-    let (cu_ref, digest_ref, _, _, _, _, _, _) =
+    let (cu_ref, digest_ref, _, _, _, _, _, _, _, _) =
         bench_backend(label, &fix, Backend::Interpreted, Some(expected_cu), None, 1);
 
     let mut backends = Vec::new();
@@ -1016,12 +1053,22 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
     backends.push(Backend::LeanLazy);
 
     for b in backends {
-        let (cu, digest, load_ms, comp_ms, first_us, warm_mean_us, warm_med_us, code_bytes) =
-            bench_backend(label, &fix, b, Some(cu_ref), Some(digest_ref), warm_iters);
+        let (
+            cu,
+            digest,
+            load_ms,
+            comp_ms,
+            first_us,
+            steady_uncached_ms,
+            warm_mean_us,
+            warm_med_us,
+            code_bytes,
+            batches,
+        ) = bench_backend(label, &fix, b, Some(cu_ref), Some(digest_ref), warm_iters);
         let cold_jit_ms = comp_ms + first_us / 1e3;
         let cold_total_ms = load_ms + cold_jit_ms;
         println!(
-            "[MAINNET_SBPF] {:<10} | {:<11} | CUs={} | digest={:02x}{:02x}{:02x}{:02x} | cold_total={:6.2}ms (load={:5.2}ms + compile={:6.3}ms + 1st_exec={:7.1}us | jit+1st={:6.2}ms) | warm_mean={:6.1}us warm_med={:6.1}us | warm/cold_exec={:5.2}x | code={}B",
+            "[MAINNET_SBPF] {:<10} | {:<11} | CUs={} | digest={:02x}{:02x}{:02x}{:02x} | cold_total={:6.2}ms (load={:5.2}ms + compile={:6.3}ms + 1st_exec={:7.1}us | jit+1st={:6.2}ms | uncached_med={:6.2}ms) | warm_mean={:6.1}us warm_med={:6.1}us | warm/cold_exec={:5.2}x | code={}B batches={}",
             label,
             b.name(),
             cu,
@@ -1034,10 +1081,12 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
             comp_ms,
             first_us,
             cold_jit_ms,
+            steady_uncached_ms,
             warm_mean_us,
             warm_med_us,
             first_us / warm_mean_us.max(0.001),
             code_bytes,
+            batches,
         );
     }
 }
