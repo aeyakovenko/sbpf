@@ -194,9 +194,28 @@ fn refill_tlb_for_addr(ctx: &mut SbpfJitContext, mapping: &MemoryMapping, vm_add
     }
 }
 
+#[inline]
+fn compute_tlb_fingerprint(mapping: &MemoryMapping) -> u64 {
+    let regions = mapping.get_regions();
+    let mut fp = (regions.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for r in regions {
+        if r.is_empty() {
+            continue;
+        }
+        let hb = r.host_buffer();
+        let v = r.vm_addr_range().start
+            ^ (r.len() as u64).rotate_left(17)
+            ^ (((hb.ptr().cast::<u8>() as u64) << 1) | u64::from(hb.is_mutable()))
+            ^ (u64::from(r.access_violation_handler_payload.is_some()) << 63);
+        fp = (fp ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fp
+}
+
 struct TrampolineState<'a, 'b, C: ContextObject> {
     vm: &'a mut EbpfVm<'b, C>,
     executable: &'a Executable<C>,
+    tlb_fingerprint: u64,
 }
 
 unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
@@ -222,7 +241,11 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
         state.vm.invoke_function(callback);
         state.vm.due_insn_count = 0;
         ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
-        sync_tlb(ctx, state.vm.memory());
+        let new_fp = compute_tlb_fingerprint(state.vm.memory());
+        if new_fp != state.tlb_fingerprint {
+            sync_tlb(ctx, state.vm.memory());
+            state.tlb_fingerprint = new_fp;
+        }
 
         match &state.vm.program_result {
             ProgramResult::Ok(val) => {
@@ -293,6 +316,7 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
             sync_tlb(ctx, state.vm.memory());
+            state.tlb_fingerprint = compute_tlb_fingerprint(state.vm.memory());
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(val) = &state.vm.program_result {
                 let v = *val;
@@ -364,6 +388,7 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
             sync_tlb(ctx, state.vm.memory());
+            state.tlb_fingerprint = compute_tlb_fingerprint(state.vm.memory());
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(_) = &state.vm.program_result {
                 if ctx.cu_remaining < tail {
@@ -472,7 +497,12 @@ impl LeanJitProgram {
         let loader_reg = executable.get_loader().get_function_registry();
         let func_reg = executable.get_function_registry();
         let start_pc = registers[11] as usize;
-        let mut state = TrampolineState { vm, executable };
+        let tlb_fingerprint = compute_tlb_fingerprint(vm.memory());
+        let mut state = TrampolineState {
+            vm,
+            executable,
+            tlb_fingerprint,
+        };
         ctx.user_data = (&raw mut state).cast::<c_void>();
 
         let exit = unsafe {
