@@ -24,6 +24,10 @@ jobs:
         if: matrix.backend == 'lean'
         run: |
           cargo test --release --test bench_direct_mapping_10x1mb -- --nocapture
+      - name: Run head-to-head executable.jit_compile() benchmark (Agave vs Lean-Eager vs Lean-Lazy)
+        if: matrix.backend == 'lean'
+        run: |
+          cargo test --release --test bench_jit_compile_vs_agave -- --nocapture
       - name: Verify benchmarks compile cleanly
         run: |
           cargo check --benches
