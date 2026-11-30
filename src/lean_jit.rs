@@ -92,19 +92,47 @@ fn map_version(ver: SBPFVersion) -> Result<Version, EbpfError> {
     }
 }
 
-/// Pre-populate both levels of the inline software TLB (`ctx.tlb` for large regions >= 64 KiB
-/// or non-input regions, and `ctx.small_tlb` for tightly packed small direct-mapped accounts
-/// < 64 KiB at arbitrary unaligned offsets).
+/// Pre-populate the direct 4 GiB bit-shift non-account slot table (`ctx.fixed_regions[0..4]`
+/// for rodata/stack/heap — skipping BOTH the TLB hash AND `MemoryMapping` entirely via
+/// `vm_addr >> 32`!) AND both levels of the inline account software TLB (`ctx.tlb` for large
+/// accounts >= 64 KiB, `ctx.small_tlb` for tightly packed small accounts < 64 KiB at arbitrary
+/// unaligned offsets).
 #[inline]
 fn sync_tlb(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
+    ctx.fixed_regions = [TlbEntry::default(); 4];
     ctx.tlb = [TlbEntry::default(); TLB_SIZE];
     ctx.small_tlb = [TlbEntry::default(); TLB_SIZE];
+
+    // Pass 1: count non-empty regions intersecting each 4 GiB non-account slot (`0..4`).
+    // A slot `s < 4` is eligible for direct `vm_addr >> 32` dispatch iff strictly ONE non-empty
+    // non-COW region resides wholly within `[s << 32, (s + 1) << 32)` (so V0 stack frame gaps
+    // with 64 sub-regions or custom multi-region test slots stay empty and fall through cleanly!).
+    let mut slot_counts = [0u32; 4];
+    for r in mapping.get_regions() {
+        if r.is_empty() {
+            continue;
+        }
+        let start = r.vm_addr_range().start;
+        let end_incl = r.vm_addr_range().end.saturating_sub(1);
+        let s0 = (start >> 32) as usize;
+        let s1 = (end_incl >> 32) as usize;
+        if s0 < 4 {
+            slot_counts[s0] = slot_counts[s0].saturating_add(1);
+        }
+        if s1 < 4 && s1 != s0 {
+            slot_counts[s1] = slot_counts[s1].saturating_add(1);
+        }
+    }
+
+    // Pass 2: populate `fixed_regions[0..4]` for single-region non-account slots, and populate
+    // `ctx.tlb` / `ctx.small_tlb` for account regions (and multi-region fallback slots).
     for r in mapping.get_regions() {
         if r.is_empty() {
             continue;
         }
         let hb = r.host_buffer();
         let start = r.vm_addr_range().start;
+        let end_incl = r.vm_addr_range().end.saturating_sub(1);
         let len = r.len() as u64;
         let entry = TlbEntry {
             vaddr: start,
@@ -112,6 +140,13 @@ fn sync_tlb(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
             write_len: if hb.is_mutable() { len } else { 0 },
             host_ptr: hb.ptr().cast::<u8>() as u64,
         };
+        let s0 = (start >> 32) as usize;
+        let s1 = (end_incl >> 32) as usize;
+        if s0 < 4 && s0 == s1 && slot_counts[s0] == 1 && r.access_violation_handler_payload.is_none()
+        {
+            ctx.fixed_regions[s0] = entry;
+            continue;
+        }
         if len >= 65_536 || start < crate::ebpf::MM_INPUT_START {
             let idx = tlb_bucket(start);
             if len >= ctx.tlb[idx].read_len {
