@@ -362,7 +362,7 @@ fn run_direct_map_pingpong_parrot() {
         )
         .unwrap();
         let mut ctx = TestContextObject {
-            remaining: 5_000_000,
+            remaining: 200_000_000,
             memory_mapping: mapping,
         };
         let mut vm = EbpfVm::new(
@@ -380,7 +380,6 @@ fn run_direct_map_pingpong_parrot() {
         let mut last_ret = 0u64;
         for _ in 0..iters {
             vm.registers[1] = ebpf::MM_INPUT_START;
-            vm.context_object_pointer.remaining = 5_000_000;
             let (cu, res) = vm.execute_program(&executable, &mut ExecutionMode::Jit, &mut []);
             last_cu = cu;
             match res {
