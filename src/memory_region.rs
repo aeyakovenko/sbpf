@@ -8,7 +8,10 @@ use crate::{
     vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
 };
 use std::fmt::Formatter;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+
+static NEXT_MAPPING_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Callback executed before generate_access_violation()
 pub type AccessViolationHandler =
@@ -641,6 +644,11 @@ pub struct MemoryMapping {
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
     initialized: bool,
+    /// Monotone per-instance identifier + mutation counter for O(1) JIT TLB coherence.
+    instance_id: u64,
+    mut_count: u64,
+    /// Index of the most recently replaced single region (cleared on bulk mutations).
+    last_replaced_region: Option<usize>,
     ty: MemoryMappingType,
 }
 
@@ -724,6 +732,9 @@ impl MemoryMapping {
             stack_frame_size: config.stack_frame_size as i64,
             sbpf_version,
             initialized: false,
+            instance_id: NEXT_MAPPING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            mut_count: 0,
+            last_replaced_region: None,
             ty,
         }
     }
@@ -891,6 +902,19 @@ impl MemoryMapping {
         }
     }
 
+    /// Monotone `(instance_id, mut_count)` epoch version for O(1) JIT TLB coherence.
+    /// Incremented on every `replace_region`, `get_regions_mut`, and `initialize`.
+    #[inline(always)]
+    pub fn version(&self) -> (u64, u64) {
+        (self.instance_id, self.mut_count)
+    }
+
+    /// Region index updated by the most recent `replace_region` call, or `None` after bulk mutations.
+    #[inline(always)]
+    pub fn last_replaced_region(&self) -> Option<usize> {
+        self.last_replaced_region
+    }
+
     /// Returns the [`MemoryRegion`]s as mutable.
     ///
     /// Modifying the regions might break the initialization constraints, so this function
@@ -898,6 +922,8 @@ impl MemoryMapping {
     /// again with [`Self::initialize`] before further use.
     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
+        self.mut_count = self.mut_count.wrapping_add(1);
+        self.last_replaced_region = None;
 
         let regions = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.regions.as_mut_slice(),
@@ -929,10 +955,15 @@ impl MemoryMapping {
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
-        match &mut self.ty {
+        let res = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
+        };
+        if res.is_ok() {
+            self.mut_count = self.mut_count.wrapping_add(1);
+            self.last_replaced_region = Some(index);
         }
+        res
     }
 
     /// Initialize the MemoryMapping
@@ -942,6 +973,8 @@ impl MemoryMapping {
             MemoryMappingType::Unaligned(inner) => inner.initialize(),
         };
         self.initialized = result.is_ok();
+        self.mut_count = self.mut_count.wrapping_add(1);
+        self.last_replaced_region = None;
         result
     }
 

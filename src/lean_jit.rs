@@ -32,8 +32,8 @@ pub fn last_slow_mem_calls() -> u64 {
 use crate::{
     elf::Executable,
     error::{EbpfError, ProgramResult, StableResult},
-    memory_region::{AccessType, MemoryMapping},
-    program::SBPFVersion,
+    memory_region::{AccessType, MemoryMapping, MemoryRegion},
+    program::{BuiltinFunction, SBPFVersion},
     vm::{ContextObject, EbpfVm},
 };
 
@@ -93,40 +93,37 @@ fn map_version(ver: SBPFVersion) -> Result<Version, EbpfError> {
     }
 }
 
-/// Pre-populate the direct 4 GiB bit-shift non-account slot table (`ctx.fixed_regions[0..4]`
-/// for rodata/stack/heap — skipping BOTH the TLB hash AND `MemoryMapping` entirely via
-/// `vm_addr >> 32`!) AND both levels of the inline account software TLB (`ctx.tlb` for large
-/// accounts >= 64 KiB, `ctx.small_tlb` for tightly packed small accounts < 64 KiB at arbitrary
-/// unaligned offsets).
-#[inline]
-fn sync_tlb(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
-    ctx.fixed_regions = [TlbEntry::default(); 4];
-    ctx.tlb = [TlbEntry::default(); TLB_SIZE];
-    ctx.small_tlb = [TlbEntry::default(); TLB_SIZE];
-
-    // Pass 1: count non-empty regions intersecting each 4 GiB non-account slot (`0..4`).
-    // A slot `s < 4` is eligible for direct `vm_addr >> 32` dispatch iff strictly ONE non-empty
-    // non-COW region resides wholly within `[s << 32, (s + 1) << 32)` (so V0 stack frame gaps
-    // with 64 sub-regions or custom multi-region test slots stay empty and fall through cleanly!).
-    let mut slot_counts = [0u32; 4];
-    for r in mapping.get_regions() {
-        if r.is_empty() {
-            continue;
+/// Insert one non-empty `TlbEntry` into `ctx.tlb` (large / non-input) or `ctx.small_tlb`
+/// (small direct-mapped accounts < 64 KiB).
+#[inline(always)]
+fn insert_tlb_entry(ctx: &mut SbpfJitContext, entry: TlbEntry) {
+    let start = entry.vaddr;
+    let len = entry.read_len;
+    if len >= 65_536 || start < crate::ebpf::MM_INPUT_START {
+        let idx = tlb_bucket(start);
+        if len >= ctx.tlb[idx].read_len {
+            ctx.tlb[idx] = entry;
         }
-        let start = r.vm_addr_range().start;
-        let end_incl = r.vm_addr_range().end.saturating_sub(1);
-        let s0 = (start >> 32) as usize;
-        let s1 = (end_incl >> 32) as usize;
-        if s0 < 4 {
-            slot_counts[s0] = slot_counts[s0].saturating_add(1);
-        }
-        if s1 < 4 && s1 != s0 {
-            slot_counts[s1] = slot_counts[s1].saturating_add(1);
+    } else {
+        let mut cursor = start;
+        let end = start.saturating_add(len);
+        let mut steps = 0usize;
+        while cursor < end && steps < 16 {
+            let sidx = small_tlb_bucket(cursor);
+            if len >= ctx.small_tlb[sidx].read_len {
+                ctx.small_tlb[sidx] = entry;
+            }
+            cursor = (cursor & !127).saturating_add(128);
+            steps += 1;
         }
     }
+}
 
-    // Pass 2: populate `fixed_regions[0..4]` for single-region non-account slots, and populate
-    // `ctx.tlb` / `ctx.small_tlb` for account regions (and multi-region fallback slots).
+/// Single-pass TLB population into an ALREADY-zeroed `SbpfJitContext` (no redundant 4.2 KiB
+/// `memset` at invocation start, and 1 pass over `mapping.get_regions()` instead of 2).
+#[inline]
+fn sync_tlb_into_zeroed(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
+    let mut slot_counts = [0u32; 4];
     for r in mapping.get_regions() {
         if r.is_empty() {
             continue;
@@ -143,32 +140,151 @@ fn sync_tlb(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
         };
         let s0 = (start >> 32) as usize;
         let s1 = (end_incl >> 32) as usize;
-        if s0 < 4 && s0 == s1 && slot_counts[s0] == 1 && r.access_violation_handler_payload.is_none()
-        {
-            ctx.fixed_regions[s0] = entry;
-            continue;
-        }
-        if len >= 65_536 || start < crate::ebpf::MM_INPUT_START {
-            let idx = tlb_bucket(start);
-            if len >= ctx.tlb[idx].read_len {
-                ctx.tlb[idx] = entry;
+
+        if s0 < 4 && s0 == s1 {
+            let c = slot_counts[s0];
+            slot_counts[s0] = c.saturating_add(1);
+            if c == 0 && r.access_violation_handler_payload.is_none() {
+                ctx.fixed_regions[s0] = entry;
+                continue;
             }
-        } else {
-            // Fill every 128-byte bucket covered by this small account (typically 1..3 buckets)
-            // so even unaligned accesses anywhere in a 165-byte account hit L2 inline!
-            let mut cursor = start;
-            let end = start.saturating_add(len);
-            let mut steps = 0usize;
-            while cursor < end && steps < 16 {
-                let sidx = small_tlb_bucket(cursor);
-                if len >= ctx.small_tlb[sidx].read_len {
-                    ctx.small_tlb[sidx] = entry;
+            // Collision on non-account slot `s0`: evict any prior `fixed_regions[s0]` entry to L1/L2.
+            if c == 1 {
+                let evicted = ctx.fixed_regions[s0];
+                if evicted.read_len != 0 {
+                    ctx.fixed_regions[s0] = TlbEntry::default();
+                    insert_tlb_entry(ctx, evicted);
                 }
-                cursor = (cursor & !127).saturating_add(128);
-                steps += 1;
+            }
+            insert_tlb_entry(ctx, entry);
+        } else {
+            if s0 < 4 {
+                let c = slot_counts[s0];
+                slot_counts[s0] = c.saturating_add(1);
+                if c == 1 {
+                    let evicted = ctx.fixed_regions[s0];
+                    if evicted.read_len != 0 {
+                        ctx.fixed_regions[s0] = TlbEntry::default();
+                        insert_tlb_entry(ctx, evicted);
+                    }
+                }
+            }
+            if s1 < 4 && s1 != s0 {
+                let c = slot_counts[s1];
+                slot_counts[s1] = c.saturating_add(1);
+                if c == 1 {
+                    let evicted = ctx.fixed_regions[s1];
+                    if evicted.read_len != 0 {
+                        ctx.fixed_regions[s1] = TlbEntry::default();
+                        insert_tlb_entry(ctx, evicted);
+                    }
+                }
+            }
+            insert_tlb_entry(ctx, entry);
+        }
+    }
+}
+
+/// Full TLB rebuild (clears all 3 tiers then runs single-pass `sync_tlb_into_zeroed`).
+#[inline]
+fn sync_tlb(ctx: &mut SbpfJitContext, mapping: &MemoryMapping) {
+    ctx.fixed_regions = [TlbEntry::default(); 4];
+    ctx.tlb = [TlbEntry::default(); TLB_SIZE];
+    ctx.small_tlb = [TlbEntry::default(); TLB_SIZE];
+    sync_tlb_into_zeroed(ctx, mapping);
+}
+
+/// O(1) incremental single-region TLB update after `MemoryMapping::replace_region(idx, r)`
+/// (proven sound by `LeanSvmJit.SyscallAndEpochTlbProofs.patchTlbRegion_preserves_sound`):
+/// updates or invalidates every slot matching `r.vaddr` across `fixed_regions`, `tlb`, and
+/// `small_tlb` (guaranteeing zero stale `host_ptr` even for multi-bucket refilled regions),
+/// then inserts `r` into its primary bucket(s) without zeroing or walking all regions!
+#[inline]
+fn patch_tlb_region(ctx: &mut SbpfJitContext, r: &MemoryRegion) {
+    let start = r.vm_addr_range().start;
+    let is_empty = r.is_empty();
+    let has_cow = r.access_violation_handler_payload.is_some();
+    let entry = if is_empty {
+        TlbEntry::default()
+    } else {
+        let hb = r.host_buffer();
+        let len = r.len() as u64;
+        TlbEntry {
+            vaddr: start,
+            read_len: len,
+            write_len: if hb.is_mutable() { len } else { 0 },
+            host_ptr: hb.ptr().cast::<u8>() as u64,
+        }
+    };
+    let fixed_replacement = if is_empty || has_cow {
+        TlbEntry::default()
+    } else {
+        entry
+    };
+    for slot in &mut ctx.fixed_regions {
+        if slot.vaddr == start && slot.read_len != 0 {
+            *slot = fixed_replacement;
+        }
+    }
+    for slot in &mut ctx.tlb {
+        if slot.vaddr == start && slot.read_len != 0 {
+            *slot = entry;
+        }
+    }
+    for slot in &mut ctx.small_tlb {
+        if slot.vaddr == start && slot.read_len != 0 {
+            *slot = entry;
+        }
+    }
+    if !is_empty {
+        insert_tlb_entry(ctx, entry);
+    }
+}
+
+/// O(1) epoch-tracked TLB coherence check (`LeanSvmJit.SyscallAndEpochTlbProofs.refreshTlbEpoch_preserves_sound`):
+/// - Fast path 1 (99%+ of syscalls): `cur_ptr == prev_ptr && cur_ver == prev_ver` → 0 work!
+/// - Fast path 2 (single COW / resize `replace_region`): O(1) `patch_tlb_region`!
+/// - Fallback (bulk mutation / CPI multi-region change / new `MemoryMapping`): `sync_tlb`.
+#[inline(always)]
+fn refresh_tlb_epoch(
+    ctx: &mut SbpfJitContext,
+    mapping: &MemoryMapping,
+    prev_ptr: &mut usize,
+    prev_ver: &mut (u64, u64),
+) {
+    let cur_ptr = mapping as *const MemoryMapping as usize;
+    let cur_ver = mapping.version();
+    if cur_ptr == *prev_ptr && cur_ver == *prev_ver {
+        return;
+    }
+    refresh_tlb_epoch_slow(ctx, mapping, cur_ptr, cur_ver, prev_ptr, prev_ver);
+}
+
+#[cold]
+#[inline(never)]
+fn refresh_tlb_epoch_slow(
+    ctx: &mut SbpfJitContext,
+    mapping: &MemoryMapping,
+    cur_ptr: usize,
+    cur_ver: (u64, u64),
+    prev_ptr: &mut usize,
+    prev_ver: &mut (u64, u64),
+) {
+    if cur_ptr == *prev_ptr
+        && cur_ver.0 == prev_ver.0
+        && cur_ver.1 == prev_ver.1.wrapping_add(1)
+    {
+        if let Some(idx) = mapping.last_replaced_region() {
+            if let Some(r) = mapping.get_regions().get(idx) {
+                patch_tlb_region(ctx, r);
+                *prev_ver = cur_ver;
+                return;
             }
         }
     }
+    sync_tlb(ctx, mapping);
+    *prev_ptr = cur_ptr;
+    *prev_ver = cur_ver;
 }
 
 /// Refill the appropriate software TLB bucket for `vm_addr` after a slow-path `MemoryMapping` hit.
@@ -194,79 +310,10 @@ fn refill_tlb_for_addr(ctx: &mut SbpfJitContext, mapping: &MemoryMapping, vm_add
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct RegionSnap {
-    vaddr: u64,
-    len: u64,
-    host_ptr: u64,
-    flags: u8, // bit 0: is_mutable, bit 1: has_cow_handler
-}
-
-#[inline(always)]
-fn snap_region(r: &crate::memory_region::MemoryRegion) -> RegionSnap {
-    let hb = r.host_buffer();
-    RegionSnap {
-        vaddr: r.vm_addr_range().start,
-        len: r.len() as u64,
-        host_ptr: hb.ptr().cast::<u8>() as u64,
-        flags: u8::from(hb.is_mutable())
-            | (u8::from(r.access_violation_handler_payload.is_some()) << 1),
-    }
-}
-
-/// Exact zero-collision `MemoryMapping` region snapshot (proves `tlb_exact_snapshot_no_stale_after_syscall`):
-/// stores up to 64 regions inline on the stack (0 heap allocations on standard txs) and compares
-/// every region's `(vaddr, len, host_ptr, is_mutable, has_cow_handler)` exactly on syscall return.
-enum TlbSnapshot {
-    Inline { buf: [RegionSnap; 64], len: usize },
-    Heap(Vec<RegionSnap>),
-}
-
-impl TlbSnapshot {
-    #[inline]
-    fn capture(mapping: &MemoryMapping) -> Self {
-        let regions = mapping.get_regions();
-        if regions.len() <= 64 {
-            let mut buf = [RegionSnap::default(); 64];
-            for (slot, r) in buf.iter_mut().zip(regions.iter()) {
-                *slot = snap_region(r);
-            }
-            Self::Inline {
-                buf,
-                len: regions.len(),
-            }
-        } else {
-            let mut v = Vec::with_capacity(regions.len());
-            for r in regions {
-                v.push(snap_region(r));
-            }
-            Self::Heap(v)
-        }
-    }
-
-    #[inline]
-    fn matches(&self, mapping: &MemoryMapping) -> bool {
-        let regions = mapping.get_regions();
-        let slice = match self {
-            Self::Inline { buf, len } => &buf[..*len],
-            Self::Heap(v) => v.as_slice(),
-        };
-        if slice.len() != regions.len() {
-            return false;
-        }
-        for (prev, r) in slice.iter().zip(regions.iter()) {
-            if *prev != snap_region(r) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 struct TrampolineState<'a, 'b, C: ContextObject> {
     vm: &'a mut EbpfVm<'b, C>,
-    executable: &'a Executable<C>,
-    tlb_snapshot: TlbSnapshot,
+    tlb_mapping_ptr: usize,
+    tlb_version: (u64, u64),
 }
 
 unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
@@ -274,28 +321,27 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
     let state = &mut *ctx.user_data.cast::<TrampolineState<'_, '_, C>>();
 
     if ctx.cb_kind == CB_KIND_SYSCALL as u32 {
-        let hash = ctx.syscall_or_op as u32;
+        let fn_addr = ctx.syscall_or_op as usize;
+        if fn_addr == 0 {
+            ctx.exit_code = SbpfExitCode::UnsupportedInstruction as u32;
+            return 1;
+        }
         let due = (state.vm.previous_instruction_meter as i64 - ctx.cu_remaining).max(0) as u64;
         state.vm.due_insn_count = due;
         state.vm.registers[0..6].copy_from_slice(&ctx.regs[0..6]);
 
-        let Some((_, (callback, _))) = state
-            .executable
-            .get_loader()
-            .get_function_registry()
-            .lookup_by_key(hash)
-        else {
-            ctx.exit_code = SbpfExitCode::UnsupportedInstruction as u32;
-            return 1;
-        };
+        // Compile-time resolved `BuiltinFunction<C>` target — ZERO runtime `FunctionRegistry` lookup!
+        let callback: BuiltinFunction<C> = std::mem::transmute::<usize, BuiltinFunction<C>>(fn_addr);
 
         state.vm.invoke_function(callback);
         state.vm.due_insn_count = 0;
         ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
-        if !state.tlb_snapshot.matches(state.vm.memory()) {
-            sync_tlb(ctx, state.vm.memory());
-            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
-        }
+        refresh_tlb_epoch(
+            ctx,
+            state.vm.memory(),
+            &mut state.tlb_mapping_ptr,
+            &mut state.tlb_version,
+        );
 
         match &state.vm.program_result {
             ProgramResult::Ok(val) => {
@@ -365,8 +411,12 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             }
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
-            sync_tlb(ctx, state.vm.memory());
-            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
+            refresh_tlb_epoch(
+                ctx,
+                state.vm.memory(),
+                &mut state.tlb_mapping_ptr,
+                &mut state.tlb_version,
+            );
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(val) = &state.vm.program_result {
                 let v = *val;
@@ -437,8 +487,12 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             }
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
-            sync_tlb(ctx, state.vm.memory());
-            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
+            refresh_tlb_epoch(
+                ctx,
+                state.vm.memory(),
+                &mut state.tlb_mapping_ptr,
+                &mut state.tlb_version,
+            );
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(_) = &state.vm.program_result {
                 if ctx.cu_remaining < tail {
@@ -479,12 +533,16 @@ impl LeanJitProgram {
         };
         let loader_reg = executable.get_loader().get_function_registry();
         let func_reg = executable.get_function_registry();
-        let inner = SbpfCompiledProgram::compile_borrowed_with_mode(
+        let inner = SbpfCompiledProgram::compile_borrowed_with_resolved_syscalls(
             cfg,
             text_bytes,
             executable.get_entrypoint_instruction_offset(),
             lazy,
-            &|hash| loader_reg.lookup_by_key(hash).is_some(),
+            &|hash| {
+                loader_reg
+                    .lookup_by_key(hash)
+                    .map(|(_, (cb, _))| cb as usize as u64)
+            },
             &|hash| func_reg.lookup_by_key(hash).map(|(_, pc)| pc),
         )
         .map_err(|e| match e {
@@ -522,13 +580,17 @@ impl LeanJitProgram {
         vm: &mut EbpfVm<C>,
         registers: [u64; 12],
     ) {
-        let mut ctx = SbpfJitContext {
-            cu_remaining: vm.previous_instruction_meter as i64,
-            call_depth: vm.call_depth as u32,
-            ..SbpfJitContext::default()
-        };
-        ctx.regs.copy_from_slice(&registers[0..11]);
-        sync_tlb(&mut ctx, vm.memory());
+        let mut regs11 = [0u64; 11];
+        regs11.copy_from_slice(&registers[0..11]);
+        let mut ctx = SbpfJitContext::new_for_invoke(
+            vm.previous_instruction_meter as i64,
+            vm.call_depth as u32,
+            &regs11,
+        );
+        let mem = vm.memory();
+        sync_tlb_into_zeroed(&mut ctx, mem);
+        let tlb_mapping_ptr = mem as *const MemoryMapping as usize;
+        let tlb_version = mem.version();
         let stack_ent = ctx.fixed_regions[2];
         let cfg = executable.get_config();
         let ver = executable.get_sbpf_version();
@@ -547,20 +609,23 @@ impl LeanJitProgram {
         let loader_reg = executable.get_loader().get_function_registry();
         let func_reg = executable.get_function_registry();
         let start_pc = registers[11] as usize;
-        let tlb_snapshot = TlbSnapshot::capture(vm.memory());
         let mut state = TrampolineState {
             vm,
-            executable,
-            tlb_snapshot,
+            tlb_mapping_ptr,
+            tlb_version,
         };
         ctx.user_data = (&raw mut state).cast::<c_void>();
 
         let exit = unsafe {
-            self.inner.run_with_text(
+            self.inner.run_with_text_resolved_syscalls(
                 &mut ctx,
                 start_pc,
                 text_bytes,
-                &|hash| loader_reg.lookup_by_key(hash).is_some(),
+                &|hash| {
+                    loader_reg
+                        .lookup_by_key(hash)
+                        .map(|(_, (cb, _))| cb as usize as u64)
+                },
                 &|hash| func_reg.lookup_by_key(hash).map(|(_, pc)| pc),
                 host_trampoline::<C>,
             )
@@ -619,6 +684,88 @@ impl LeanJitProgram {
                 vm.program_result = ProgramResult::Err(EbpfError::UnsupportedInstruction);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ebpf, memory_region::MemoryRegion, vm::Config};
+
+    #[test]
+    fn test_epoch_version_and_incremental_patch_no_stale_host_ptr() {
+        let cfg = Config::default();
+        let ro = vec![0xAAu8; 4096];
+        let mut stack = vec![0xBBu8; cfg.stack_size()];
+        let mut acc_old = vec![0x11u8; 131_072]; // 128 KiB input region (>= 64 KiB -> L1)
+        let mut acc_new = vec![0x22u8; 262_144]; // 256 KiB grown replacement at a DIFFERENT host_ptr!
+
+        let regions = vec![
+            MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START),
+            MemoryRegion::new(&raw mut stack[..], ebpf::MM_STACK_START),
+            MemoryRegion::new(&raw mut acc_old[..], ebpf::MM_INPUT_START),
+        ];
+        let mut mapping = unsafe { MemoryMapping::new(regions, &cfg, SBPFVersion::V3) }.unwrap();
+        let ver0 = mapping.version();
+
+        // Distinct mapping gets a strictly distinct instance_id (even at same stack addr).
+        let regions2 = vec![MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START)];
+        let mapping2 = unsafe { MemoryMapping::new(regions2, &cfg, SBPFVersion::V3) }.unwrap();
+        assert_ne!(mapping.version().0, mapping2.version().0);
+
+        let mut ctx = SbpfJitContext::new_for_invoke(100_000, 0, &[0u64; 11]);
+        sync_tlb_into_zeroed(&mut ctx, &mapping);
+        // Simulate a refilled secondary bucket for the same 128 KiB input region!
+        let alt_bucket = (tlb_bucket(ebpf::MM_INPUT_START) + 7) & (TLB_SIZE - 1);
+        ctx.tlb[alt_bucket] = ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)];
+        assert_eq!(ctx.tlb[alt_bucket].host_ptr, acc_old.as_mut_ptr() as u64);
+
+        let mut prev_ptr = &mapping as *const MemoryMapping as usize;
+        let mut prev_ver = ver0;
+
+        // 1. No-op syscall: epoch unchanged -> O(1) skip.
+        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+        assert_eq!(prev_ver, ver0);
+        assert_eq!(ctx.tlb[alt_bucket].host_ptr, acc_old.as_mut_ptr() as u64);
+
+        // 2. Single-region COW/resize replace_region -> incremental patch updates BOTH buckets!
+        unsafe {
+            mapping
+                .replace_region(2, MemoryRegion::new(&raw mut acc_new[..], ebpf::MM_INPUT_START))
+                .unwrap();
+        }
+        assert_eq!(mapping.version(), (ver0.0, ver0.1 + 1));
+        assert_eq!(mapping.last_replaced_region(), Some(2));
+        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+        assert_eq!(prev_ver, mapping.version());
+        assert_eq!(
+            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].host_ptr,
+            acc_new.as_mut_ptr() as u64
+        );
+        assert_eq!(
+            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].write_len,
+            262_144
+        );
+        assert_eq!(
+            ctx.tlb[alt_bucket].host_ptr,
+            acc_new.as_mut_ptr() as u64,
+            "secondary refilled bucket must never retain stale host_ptr!"
+        );
+
+        // 3. Bulk mutation (`get_regions_mut` + `initialize`) clears `last_replaced_region` and triggers full `sync_tlb`.
+        let _ = mapping.get_regions_mut();
+        assert_eq!(mapping.last_replaced_region(), None);
+        mapping.initialize().unwrap();
+        assert_eq!(mapping.last_replaced_region(), None);
+        refresh_tlb_epoch(&mut ctx, &mapping, &mut prev_ptr, &mut prev_ver);
+        assert_eq!(prev_ver, mapping.version());
+        assert_eq!(
+            ctx.tlb[tlb_bucket(ebpf::MM_INPUT_START)].host_ptr,
+            acc_new.as_mut_ptr() as u64
+        );
+        // After full sync_tlb, the synthetic alt_bucket was cleared.
+        assert_eq!(ctx.tlb[alt_bucket].read_len, 0);
+        let _ = (ro.as_ptr(), stack.as_ptr());
     }
 }
 
