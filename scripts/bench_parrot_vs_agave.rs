@@ -328,6 +328,7 @@ fn run_direct_map_pingpong_parrot() {
         noop_instruction_rate: 0,
         ..Config::default()
     };
+    let stack_size = config.stack_size();
     let loader = Arc::new(BuiltinProgram::<TestContextObject>::new_loader(config));
     let executable = assemble::<TestContextObject>(&asm, loader.clone()).unwrap();
     executable.verify::<RequisiteVerifier>().unwrap();
@@ -339,7 +340,7 @@ fn run_direct_map_pingpong_parrot() {
         } else {
             executable.jit_compile().unwrap();
         }
-        let mut stack = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(config.stack_size());
+        let mut stack = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(stack_size);
         let mut heap = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(32 * 1024);
         let mut additional_regions = Vec::with_capacity(1 + NUM_ACCOUNTS * 2);
         additional_regions.push(MemoryRegion::new(
@@ -369,7 +370,7 @@ fn run_direct_map_pingpong_parrot() {
             loader.clone(),
             executable.get_sbpf_version(),
             &mut ctx,
-            config.stack_size(),
+            stack_size,
         );
         vm.registers[1] = ebpf::MM_INPUT_START;
         // Warmup
