@@ -31,13 +31,17 @@ jobs:
           gunzip -c /tmp/lean-svm-jit/crates/lean-svm-jit/tests/fixtures/pump.bin.gz > /tmp/pump.bin
           gunzip -c /tmp/lean-svm-jit/crates/lean-svm-jit/tests/fixtures/jup6.bin.gz > /tmp/jup6.bin
           cargo test --release --test bench_jit_compile_vs_agave -- --nocapture
+          cargo test --release --test bench_mainnet_pump_jup_sbpf -- --nocapture
       - name: Run Parrot (anza-xyz/sbpf parrot/perf) head-to-head compile & Direct Mapping benchmark
         if: matrix.backend == 'lean'
         run: |
           git clone --depth 1 --branch parrot/perf https://github.com/anza-xyz/sbpf.git /tmp/sbpf-parrot
           cp scripts/bench_parrot_vs_agave.rs /tmp/sbpf-parrot/tests/bench_parrot_vs_agave.rs
+          cp scripts/bench_parrot_pump_jup.rs /tmp/sbpf-parrot/tests/bench_parrot_pump_jup.rs
+          sed -i '/^\[dev-dependencies\]/a lean-svm-jit = { path = "/tmp/lean-svm-jit/crates/lean-svm-jit", default-features = false }' /tmp/sbpf-parrot/Cargo.toml
           cd /tmp/sbpf-parrot
           cargo test --release --test bench_parrot_vs_agave -- --nocapture
+          cargo test --release --test bench_parrot_pump_jup -- --nocapture
       - name: Verify benchmarks compile cleanly
         run: |
           cargo check --benches
