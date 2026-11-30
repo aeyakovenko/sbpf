@@ -592,10 +592,12 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
         };
 
         let _lean_exec_us = if !cow { bench_exec(&exe_lean) } else { 0.0 };
+        let _lazy_exec_us = if !cow { bench_exec(&exe_lazy) } else { 0.0 };
 
         #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
         {
             let lean_exec_us = _lean_exec_us;
+            let lazy_exec_us = _lazy_exec_us;
             let exe_agave = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
             exe_agave.verify::<RequisiteVerifier>().unwrap();
             let t_comp_agave = Instant::now();
@@ -611,8 +613,9 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
             let agave_exec_us = if !cow { bench_exec(&exe_agave) } else { 0.0 };
             if !cow {
                 println!(
-                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us | speedup={:.2}x",
-                    agave_exec_us / lean_exec_us
+                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us ({:.2}x) lazy={lazy_exec_us:.1}us ({:.2}x)",
+                    agave_exec_us / lean_exec_us,
+                    agave_exec_us / lazy_exec_us,
                 );
             } else {
                 println!(
@@ -624,6 +627,120 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
         {
             println!(
                 "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | bit-exact PASS"
+            );
+        }
+    }
+
+    // Also benchmark pure ALU loop & internal function-call loop execution across Agave,
+    // Lean-Eager, and Lean-Lazy (paired with Parrot in `bench_parrot_vs_agave.rs`).
+    bench_compute_and_call_loops();
+}
+
+const ASM_ALU_LOOP: &str = "
+    mov64 r0, 1
+    mov64 r2, 30000
+    mov64 r3, 0x9e37
+loop:
+    add64 r0, r2
+    xor64 r0, r3
+    lsh64 r3, 1
+    xor64 r3, r0
+    sub64 r2, 1
+    jne r2, 0, loop
+    exit
+";
+
+const ASM_CALL_LOOP: &str = "
+    mov64 r0, 7
+    mov64 r6, 8000
+loop:
+    mov64 r1, r0
+    mov64 r2, r6
+    call helper
+    sub64 r6, 1
+    jne r6, 0, loop
+    exit
+helper:
+    add64 r0, r1
+    xor64 r0, r2
+    add64 r0, 13
+    exit
+";
+
+fn bench_compute_and_call_loops() {
+    let cases = [
+        ("ALU self-loop (30k iters)", ASM_ALU_LOOP, 500_000u64),
+        ("Call+return loop (8k iters)", ASM_CALL_LOOP, 500_000u64),
+    ];
+    for &(name, asm, budget) in &cases {
+        let config = Config {
+            noop_instruction_rate: 0,
+            enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
+            ..Config::default()
+        };
+        let loader = Arc::new(BuiltinProgram::<TestContextObject>::new_loader(config));
+        let run_bench = |mode_tag: u8| -> (u64, u64, f64) {
+            let exe = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
+            exe.verify::<RequisiteVerifier>().unwrap();
+            match mode_tag {
+                0 => exe.jit_compile_lean().unwrap(),
+                1 => exe.jit_compile_lean_lazy().unwrap(),
+                #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+                2 => exe.jit_compile_agave().unwrap(),
+                _ => exe.jit_compile_lean().unwrap(),
+            }
+            let cfg = exe.get_config();
+            let ver = exe.get_sbpf_version();
+            let mut stack = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(cfg.stack_size());
+            let stack_len = stack.len();
+            let mut heap = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(32 * 1024);
+            let regions = vec![
+                exe.get_ro_region(),
+                MemoryRegion::new(&mut stack, ebpf::MM_STACK_START),
+                MemoryRegion::new(&mut heap, ebpf::MM_HEAP_START),
+            ];
+            let mut ctx_obj = TestContextObject::new(budget);
+            ctx_obj.memory_mapping = unsafe { MemoryMapping::new(regions, cfg, ver).unwrap() };
+            let mut call_frames = vec![CallFrame::default(); cfg.max_call_depth];
+            // Warmup (also triggers lazy compilation on first run)
+            let (cu, ret) = {
+                ctx_obj.remaining = budget;
+                let mut vm = EbpfVm::new(loader.clone(), ver, &mut ctx_obj, stack_len);
+                let (c, r) = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut call_frames);
+                (c, r.unwrap())
+            };
+            let iters: usize = if cfg!(all(target_arch = "x86_64", unix)) {
+                50
+            } else {
+                2
+            };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                ctx_obj.remaining = budget;
+                let mut vm = EbpfVm::new(loader.clone(), ver, &mut ctx_obj, stack_len);
+                let (_, r) = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut call_frames);
+                r.unwrap();
+            }
+            (cu, ret, t0.elapsed().as_secs_f64() * 1e6 / (iters as f64))
+        };
+
+        let (cu_e, ret_e, us_e) = run_bench(0);
+        let (cu_z, ret_z, us_z) = run_bench(1);
+        assert_eq!((cu_e, ret_e), (cu_z, ret_z), "eager vs lazy mismatch on {name}");
+        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+        {
+            let (cu_a, ret_a, us_a) = run_bench(2);
+            assert_eq!((cu_e, ret_e), (cu_a, ret_a), "lean vs agave mismatch on {name}");
+            println!(
+                "[EXEC_LOOP] {name:<28} | CUs={cu_a} | Agave={us_a:.1}us | Lean-Eager={us_e:.1}us ({:.2}x) | Lean-Lazy={us_z:.1}us ({:.2}x)",
+                us_a / us_e,
+                us_a / us_z,
+            );
+        }
+        #[cfg(not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")))]
+        {
+            println!(
+                "[EXEC_LOOP] {name:<28} | CUs={cu_e} | Lean-Eager={us_e:.1}us | Lean-Lazy={us_z:.1}us | bit-exact PASS"
             );
         }
     }

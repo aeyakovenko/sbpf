@@ -296,9 +296,10 @@ fn bench_parrot_compile_and_direct_mapping() {
         ],
     );
 
-    // Also run the exact same 10x1MiB unaligned ping-pong Direct Mapping execution workload
-    // to compare Parrot execution speed vs Agave on the exact same CPU!
+    // Also run the exact same 10x1MiB unaligned ping-pong Direct Mapping + ALU/call loop
+    // execution workloads to compare Parrot execution speed vs Agave on the exact same CPU!
     run_direct_map_pingpong_parrot();
+    run_compute_and_call_loops_parrot();
 }
 
 fn mainnet_loader() -> Arc<BuiltinProgram<TestContextObject>> {
@@ -506,4 +507,103 @@ fn run_direct_map_pingpong_parrot() {
         fmt_dur(dt_parrot),
         dt_agave.as_secs_f64() / dt_parrot.as_secs_f64().max(1e-12),
     );
+}
+
+const ASM_ALU_LOOP: &str = "
+    mov64 r0, 1
+    mov64 r2, 30000
+    mov64 r3, 0x9e37
+loop:
+    add64 r0, r2
+    xor64 r0, r3
+    lsh64 r3, 1
+    xor64 r3, r0
+    sub64 r2, 1
+    jne r2, 0, loop
+    exit
+";
+
+const ASM_CALL_LOOP: &str = "
+    mov64 r0, 7
+    mov64 r6, 8000
+loop:
+    mov64 r1, r0
+    mov64 r2, r6
+    call helper
+    sub64 r6, 1
+    jne r6, 0, loop
+    exit
+helper:
+    add64 r0, r1
+    xor64 r0, r2
+    add64 r0, 13
+    exit
+";
+
+fn run_compute_and_call_loops_parrot() {
+    let cases = [
+        ("ALU self-loop (30k iters)", ASM_ALU_LOOP),
+        ("Call+return loop (8k iters)", ASM_CALL_LOOP),
+    ];
+    for &(name, asm) in &cases {
+        let config = Config {
+            noop_instruction_rate: 0,
+            enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
+            ..Config::default()
+        };
+        let stack_size = config.stack_size();
+        let loader = Arc::new(BuiltinProgram::<TestContextObject>::new_loader(config));
+        let exe = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
+        exe.verify::<RequisiteVerifier>().unwrap();
+
+        let mut run_mode = |use_parrot: bool| -> (u64, u64, Duration) {
+            let _ = exe.take_compiled_program();
+            if use_parrot {
+                exe.parrot_compile().unwrap();
+            } else {
+                exe.jit_compile().unwrap();
+            }
+            let mut stack = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(stack_size);
+            let mut heap = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(32 * 1024);
+            let mapping = solana_sbpf::test_utils::create_memory_mapping(
+                &exe,
+                &mut stack,
+                &mut heap,
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            let mut ctx = TestContextObject {
+                remaining: 500_000_000,
+                memory_mapping: mapping,
+            };
+            let mut vm = EbpfVm::new(loader.clone(), exe.get_sbpf_version(), &mut ctx, stack_size);
+            let _ = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut []);
+            let iters = 50u32;
+            let t0 = Instant::now();
+            let mut last_cu = 0u64;
+            let mut last_ret = 0u64;
+            for _ in 0..iters {
+                let (cu, res) = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut []);
+                last_cu = cu;
+                match res {
+                    ProgramResult::Ok(v) => last_ret = v,
+                    ProgramResult::Err(e) => panic!("exec failed: {:?}", e),
+                }
+            }
+            (last_cu, last_ret, t0.elapsed() / iters)
+        };
+
+        let (cu_a, ret_a, dt_a) = run_mode(false);
+        let (cu_p, ret_p, dt_p) = run_mode(true);
+        assert_eq!((cu_a, ret_a), (cu_p, ret_p));
+        println!(
+            "[PARROT_EXEC_LOOP] {:<28} | CUs={} | Agave={} | Parrot={} ({:.2}x vs Agave)",
+            name,
+            cu_a,
+            fmt_dur(dt_a),
+            fmt_dur(dt_p),
+            dt_a.as_secs_f64() / dt_p.as_secs_f64().max(1e-12),
+        );
+    }
 }
