@@ -326,6 +326,7 @@ fn run_direct_map_pingpong_parrot() {
     let config = Config {
         aligned_memory_mapping: false,
         noop_instruction_rate: 0,
+        enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
         ..Config::default()
     };
     let stack_size = config.stack_size();

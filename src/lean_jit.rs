@@ -383,7 +383,7 @@ impl LeanJitProgram {
         };
         let loader_reg = executable.get_loader().get_function_registry();
         let func_reg = executable.get_function_registry();
-        let inner = SbpfCompiledProgram::compile_with_mode(
+        let inner = SbpfCompiledProgram::compile_borrowed_with_mode(
             cfg,
             text_bytes,
             executable.get_entrypoint_instruction_offset(),
@@ -429,11 +429,23 @@ impl LeanJitProgram {
         ctx.regs.copy_from_slice(&registers[0..11]);
         sync_tlb(&mut ctx, vm.memory());
 
+        let (_, text_bytes) = executable.get_text_bytes();
+        let loader_reg = executable.get_loader().get_function_registry();
+        let func_reg = executable.get_function_registry();
         let start_pc = registers[11] as usize;
         let mut state = TrampolineState { vm, executable };
         ctx.user_data = (&raw mut state).cast::<c_void>();
 
-        let exit = unsafe { self.inner.run(&mut ctx, start_pc, host_trampoline::<C>) };
+        let exit = unsafe {
+            self.inner.run_with_text(
+                &mut ctx,
+                start_pc,
+                text_bytes,
+                &|hash| loader_reg.lookup_by_key(hash).is_some(),
+                &|hash| func_reg.lookup_by_key(hash).map(|(_, pc)| pc),
+                host_trampoline::<C>,
+            )
+        };
 
         // Drop `state` borrow cleanly so we can write back directly to `vm`.
         let _ = state;
