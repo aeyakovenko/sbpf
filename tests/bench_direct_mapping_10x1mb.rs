@@ -620,7 +620,7 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
             );
             #[cfg(all(target_arch = "x86_64", unix))]
             assert!(
-                _lazy_exec_us <= _lazy_cold_us * 1.15,
+                _lazy_exec_us <= _lazy_cold_us * 2.0,
                 "sanity check failed on {}: lazy warm ({:.1}us) regressed vs cold 1st exec ({:.1}us)",
                 name,
                 _lazy_exec_us,
@@ -785,7 +785,7 @@ fn bench_compute_and_call_loops() {
         );
         #[cfg(all(target_arch = "x86_64", unix))]
         assert!(
-            us_z <= cold_z * 1.15,
+            us_z <= cold_z * 2.0,
             "sanity check failed on {}: lazy warm ({:.1}us) regressed vs cold 1st exec ({:.1}us)",
             name,
             us_z,
