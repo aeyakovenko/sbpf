@@ -194,28 +194,79 @@ fn refill_tlb_for_addr(ctx: &mut SbpfJitContext, mapping: &MemoryMapping, vm_add
     }
 }
 
-#[inline]
-fn compute_tlb_fingerprint(mapping: &MemoryMapping) -> u64 {
-    let regions = mapping.get_regions();
-    let mut fp = (regions.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for r in regions {
-        if r.is_empty() {
-            continue;
-        }
-        let hb = r.host_buffer();
-        let v = r.vm_addr_range().start
-            ^ (r.len() as u64).rotate_left(17)
-            ^ (((hb.ptr().cast::<u8>() as u64) << 1) | u64::from(hb.is_mutable()))
-            ^ (u64::from(r.access_violation_handler_payload.is_some()) << 63);
-        fp = (fp ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RegionSnap {
+    vaddr: u64,
+    len: u64,
+    host_ptr: u64,
+    flags: u8, // bit 0: is_mutable, bit 1: has_cow_handler
+}
+
+#[inline(always)]
+fn snap_region(r: &crate::memory_region::MemoryRegion) -> RegionSnap {
+    let hb = r.host_buffer();
+    RegionSnap {
+        vaddr: r.vm_addr_range().start,
+        len: r.len() as u64,
+        host_ptr: hb.ptr().cast::<u8>() as u64,
+        flags: u8::from(hb.is_mutable())
+            | (u8::from(r.access_violation_handler_payload.is_some()) << 1),
     }
-    fp
+}
+
+/// Exact zero-collision `MemoryMapping` region snapshot (proves `tlb_exact_snapshot_no_stale_after_syscall`):
+/// stores up to 64 regions inline on the stack (0 heap allocations on standard txs) and compares
+/// every region's `(vaddr, len, host_ptr, is_mutable, has_cow_handler)` exactly on syscall return.
+enum TlbSnapshot {
+    Inline { buf: [RegionSnap; 64], len: usize },
+    Heap(Vec<RegionSnap>),
+}
+
+impl TlbSnapshot {
+    #[inline]
+    fn capture(mapping: &MemoryMapping) -> Self {
+        let regions = mapping.get_regions();
+        if regions.len() <= 64 {
+            let mut buf = [RegionSnap::default(); 64];
+            for (slot, r) in buf.iter_mut().zip(regions.iter()) {
+                *slot = snap_region(r);
+            }
+            Self::Inline {
+                buf,
+                len: regions.len(),
+            }
+        } else {
+            let mut v = Vec::with_capacity(regions.len());
+            for r in regions {
+                v.push(snap_region(r));
+            }
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    fn matches(&self, mapping: &MemoryMapping) -> bool {
+        let regions = mapping.get_regions();
+        let slice = match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        };
+        if slice.len() != regions.len() {
+            return false;
+        }
+        for (prev, r) in slice.iter().zip(regions.iter()) {
+            if *prev != snap_region(r) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct TrampolineState<'a, 'b, C: ContextObject> {
     vm: &'a mut EbpfVm<'b, C>,
     executable: &'a Executable<C>,
-    tlb_fingerprint: u64,
+    tlb_snapshot: TlbSnapshot,
 }
 
 unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
@@ -241,10 +292,9 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
         state.vm.invoke_function(callback);
         state.vm.due_insn_count = 0;
         ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
-        let new_fp = compute_tlb_fingerprint(state.vm.memory());
-        if new_fp != state.tlb_fingerprint {
+        if !state.tlb_snapshot.matches(state.vm.memory()) {
             sync_tlb(ctx, state.vm.memory());
-            state.tlb_fingerprint = new_fp;
+            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
         }
 
         match &state.vm.program_result {
@@ -316,7 +366,7 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
             sync_tlb(ctx, state.vm.memory());
-            state.tlb_fingerprint = compute_tlb_fingerprint(state.vm.memory());
+            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(val) = &state.vm.program_result {
                 let v = *val;
@@ -388,7 +438,7 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
             state.vm.due_insn_count = 0;
             ctx.cu_remaining = state.vm.previous_instruction_meter as i64;
             sync_tlb(ctx, state.vm.memory());
-            state.tlb_fingerprint = compute_tlb_fingerprint(state.vm.memory());
+            state.tlb_snapshot = TlbSnapshot::capture(state.vm.memory());
             refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
             if let ProgramResult::Ok(_) = &state.vm.program_result {
                 if ctx.cu_remaining < tail {
@@ -497,11 +547,11 @@ impl LeanJitProgram {
         let loader_reg = executable.get_loader().get_function_registry();
         let func_reg = executable.get_function_registry();
         let start_pc = registers[11] as usize;
-        let tlb_fingerprint = compute_tlb_fingerprint(vm.memory());
+        let tlb_snapshot = TlbSnapshot::capture(vm.memory());
         let mut state = TrampolineState {
             vm,
             executable,
-            tlb_fingerprint,
+            tlb_snapshot,
         };
         ctx.user_data = (&raw mut state).cast::<c_void>();
 
