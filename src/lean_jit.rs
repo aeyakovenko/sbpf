@@ -14,7 +14,8 @@ use lean_svm_jit::{
     sbpf::Version,
     sbpf_jit::{
         small_tlb_bucket, tlb_bucket, SbpfCompileConfig, SbpfCompileError, SbpfCompiledProgram,
-        SbpfExitCode, SbpfJitContext, TlbEntry, CB_KIND_SLOW_MEM, CB_KIND_SYSCALL, TLB_SIZE,
+        SbpfExitCode, SbpfJitContext, TlbEntry, CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM,
+        CB_KIND_SYSCALL, TLB_SIZE,
     },
 };
 
@@ -30,8 +31,8 @@ pub fn last_slow_mem_calls() -> u64 {
 
 use crate::{
     elf::Executable,
-    error::{EbpfError, ProgramResult},
-    memory_region::MemoryMapping,
+    error::{EbpfError, ProgramResult, StableResult},
+    memory_region::{AccessType, MemoryMapping},
     program::SBPFVersion,
     vm::{ContextObject, EbpfVm},
 };
@@ -233,6 +234,26 @@ unsafe extern "C" fn host_trampoline<C: ContextObject>(ctx_ptr: u64) -> u32 {
                 1
             }
         }
+    } else if ctx.cb_kind == CB_KIND_RESOLVE_ADDR as u32 {
+        ctx.slow_mem_calls = ctx.slow_mem_calls.saturating_add(1);
+        let packed = ctx.syscall_or_op;
+        let width = packed & 0xFF;
+        let is_store = ((packed >> 8) & 1) != 0;
+        let access = if is_store {
+            AccessType::Store
+        } else {
+            AccessType::Load
+        };
+        let vm_addr = ctx.slow_mem_addr;
+        if let StableResult::Ok(hb) = state.vm.memory().map(access, vm_addr, width) {
+            refill_tlb_for_addr(ctx, state.vm.memory(), vm_addr);
+            ctx.slow_mem_val = hb.ptr().cast::<u8>() as u64;
+            return 0;
+        }
+        // Genuine AccessViolation or COW AccessViolationHandler: hand `ret_hot_off` back to
+        // `run_with_text` to resolve exact `(fault_pc, tail)` and execute `CB_KIND_SLOW_MEM`.
+        ctx.exit_code = SbpfExitCode::ResolveMemFault as u32;
+        1
     } else if ctx.cb_kind == CB_KIND_SLOW_MEM as u32 {
         ctx.slow_mem_calls = ctx.slow_mem_calls.saturating_add(1);
         let packed = ctx.syscall_or_op;
@@ -428,6 +449,19 @@ impl LeanJitProgram {
         };
         ctx.regs.copy_from_slice(&registers[0..11]);
         sync_tlb(&mut ctx, vm.memory());
+        let stack_ent = ctx.fixed_regions[2];
+        let cfg = executable.get_config();
+        let ver = executable.get_sbpf_version();
+        if !ver.manual_stack_frame_bump()
+            && stack_ent.vaddr == crate::ebpf::MM_STACK_START
+            && stack_ent.write_len >= cfg.stack_size() as u64
+            && ctx.regs[10] == crate::ebpf::MM_STACK_START + cfg.stack_frame_size as u64
+            && ctx.call_depth == 0
+        {
+            ctx.stack_bias = stack_ent
+                .host_ptr
+                .wrapping_sub(crate::ebpf::MM_STACK_START);
+        }
 
         let (_, text_bytes) = executable.get_text_bytes();
         let loader_reg = executable.get_loader().get_function_registry();
@@ -488,8 +522,13 @@ impl LeanJitProgram {
                 // `vm.program_result` was already populated with the exact `EbpfError`
                 // by `load_second_attempt`/`store_second_attempt` or `invoke_function`.
             }
-            Ok(SbpfExitCode::ExactStepOoc) | Ok(SbpfExitCode::Continue) => {
-                unreachable!("dispatch loop should never return Continue/ExactStepOoc");
+            Ok(SbpfExitCode::ExactStepOoc)
+            | Ok(SbpfExitCode::ExactStepOocRip)
+            | Ok(SbpfExitCode::ResolveMemFault)
+            | Ok(SbpfExitCode::TrapDivZeroRip)
+            | Ok(SbpfExitCode::TrapDivOverflowRip)
+            | Ok(SbpfExitCode::Continue) => {
+                unreachable!("dispatch loop should never return internal exit codes");
             }
             Err(_) => {
                 vm.program_result = ProgramResult::Err(EbpfError::UnsupportedInstruction);

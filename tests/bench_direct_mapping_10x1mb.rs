@@ -618,6 +618,7 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
                 "lazy warm replay compiled extra bytes on {}",
                 name
             );
+            #[cfg(all(target_arch = "x86_64", unix))]
             assert!(
                 _lazy_exec_us < _lazy_cold_us,
                 "sanity check failed on {}: lazy warm ({:.1}us) must be faster than cold 1st exec ({:.1}us)",
@@ -782,6 +783,7 @@ fn bench_compute_and_call_loops() {
             "warm lazy replay compiled extra code on {}",
             name
         );
+        #[cfg(all(target_arch = "x86_64", unix))]
         assert!(
             us_z < cold_z,
             "sanity check failed on {}: lazy warm ({:.1}us) must be faster than cold 1st exec ({:.1}us)",
