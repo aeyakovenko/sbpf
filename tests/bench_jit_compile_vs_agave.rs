@@ -9,12 +9,20 @@
 #![allow(clippy::arithmetic_side_effects)]
 #![cfg(feature = "lean-jit")]
 
-use std::{fs::File, io::Read, sync::Arc, time::{Duration, Instant}};
+use std::{
+    convert::TryInto,
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use solana_sbpf::{
     assembler::assemble,
     elf::Executable,
     program::{BuiltinProgram, FunctionRegistry, SBPFVersion},
+    test_syscalls::SyscallString,
     test_utils::TestContextObject,
     verifier::RequisiteVerifier,
     vm::Config,
@@ -288,5 +296,99 @@ fn bench_executable_jit_compile_agave_vs_lean() {
         1,
         3,
     );
+
+    bench_mainnet_fixture_elfs("/tmp/pump.bin", &[
+        ("mainnet_pump_fun", 0),
+        ("mainnet_ata", 1),
+        ("mainnet_spl_token", 2),
+    ]);
+    bench_mainnet_fixture_elfs("/tmp/jup6.bin", &[
+        ("mainnet_jupiter_v6", 0),
+        ("mainnet_manifest_v3", 3),
+        ("mainnet_token_2022", 4),
+        ("mainnet_pumpswap", 5),
+    ]);
     println!("================================================================================");
+}
+
+fn mainnet_loader() -> Arc<BuiltinProgram<TestContextObject>> {
+    let config = Config {
+        noop_instruction_rate: 0,
+        ..Config::default()
+    };
+    let mut loader = BuiltinProgram::<TestContextObject>::new_loader(config);
+    for name in [
+        "abort",
+        "sol_panic_",
+        "sol_log_",
+        "sol_log_64_",
+        "sol_log_compute_units_",
+        "sol_log_pubkey",
+        "sol_log_data",
+        "sol_create_program_address",
+        "sol_try_find_program_address",
+        "sol_sha256",
+        "sol_keccak256",
+        "sol_secp256k1_recover",
+        "sol_blake3",
+        "sol_poseidon",
+        "sol_memcpy_",
+        "sol_memmove_",
+        "sol_memcmp_",
+        "sol_memset_",
+        "sol_alloc_free_",
+        "sol_invoke_signed_c",
+        "sol_invoke_signed_rust",
+        "sol_set_return_data",
+        "sol_get_return_data",
+        "sol_get_stack_height",
+        "sol_get_clock_sysvar",
+        "sol_get_epoch_schedule_sysvar",
+        "sol_get_fees_sysvar",
+        "sol_get_rent_sysvar",
+        "sol_get_last_restart_slot",
+        "sol_get_epoch_rewards_sysvar",
+        "sol_get_sysvar",
+        "sol_remaining_compute_units",
+        "sol_get_processed_sibling_instruction",
+        "sol_curve_validate_point",
+        "sol_curve_group_op",
+        "sol_curve_multiscalar_mul",
+        "sol_alt_bn128_group_op",
+        "sol_alt_bn128_compression",
+        "sol_big_mod_exp",
+    ] {
+        let _ = loader.register_definition::<SyscallString>(name);
+    }
+    Arc::new(loader)
+}
+
+fn bench_mainnet_fixture_elfs(path: &str, selected: &[(&str, usize)]) {
+    if !Path::new(path).exists() {
+        return;
+    }
+    let buf = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {}", path, e));
+    let mut off = 8 + 8 + 8 + 32; // slot, block_time, mainnet_cu, payer
+    let n_progs = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+    let mut elfs = Vec::with_capacity(n_progs);
+    for _ in 0..n_progs {
+        off += 32; // program_id
+        let sz = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        elfs.push(&buf[off..off + sz]);
+        off += sz;
+    }
+    let loader = mainnet_loader();
+    for &(label, idx) in selected {
+        if idx >= elfs.len() {
+            continue;
+        }
+        let executable = Executable::<TestContextObject>::from_elf(elfs[idx], loader.clone())
+            .unwrap_or_else(|e| panic!("from_elf {}: {:?}", label, e));
+        executable
+            .verify::<RequisiteVerifier>()
+            .unwrap_or_else(|e| panic!("verify {}: {:?}", label, e));
+        run_case(label, &executable, 2, 10);
+    }
 }

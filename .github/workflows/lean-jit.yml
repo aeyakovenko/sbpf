@@ -24,9 +24,12 @@ jobs:
         if: matrix.backend == 'lean'
         run: |
           cargo test --release --test bench_direct_mapping_10x1mb -- --nocapture
-      - name: Run head-to-head executable.jit_compile() benchmark (Agave vs Lean-Eager vs Lean-Lazy)
+      - name: Run head-to-head executable.jit_compile() benchmark (Agave vs Lean-Eager vs Lean-Lazy + real mainnet Pump.fun & Jupiter v6 ELFs)
         if: matrix.backend == 'lean'
         run: |
+          git clone --depth 1 https://github.com/aeyakovenko/lean-svm-jit.git /tmp/lean-svm-jit
+          gunzip -c /tmp/lean-svm-jit/crates/lean-svm-jit/tests/fixtures/pump.bin.gz > /tmp/pump.bin
+          gunzip -c /tmp/lean-svm-jit/crates/lean-svm-jit/tests/fixtures/jup6.bin.gz > /tmp/jup6.bin
           cargo test --release --test bench_jit_compile_vs_agave -- --nocapture
       - name: Run Parrot (anza-xyz/sbpf parrot/perf) head-to-head compile & Direct Mapping benchmark
         if: matrix.backend == 'lean'
