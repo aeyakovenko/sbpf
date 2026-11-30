@@ -561,7 +561,8 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
         } else {
             2
         };
-        let bench_exec = |exe: &solana_sbpf::elf::Executable<TestContextObject>| -> f64 {
+        // Returns `(cold_1st_exec_us, warm_avg_us, code_len_after_cold, code_len_after_warm)`.
+        let bench_exec = |exe: &solana_sbpf::elf::Executable<TestContextObject>| -> (f64, f64, usize, usize) {
             let mut env = DirectMapEnv::new(acct_size);
             let config = exe.get_config();
             let ver = exe.get_sbpf_version();
@@ -572,14 +573,20 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
             let mut ctx_obj = TestContextObject::new(budget);
             ctx_obj.memory_mapping = unsafe { MemoryMapping::new(regions, config, ver).unwrap() };
             let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
-            // Warmup
-            {
+            // Cold 1st execution on this executable (compiles lazy blocks on first entry)
+            let cold_us = {
                 ctx_obj.remaining = budget;
                 let mut vm = EbpfVm::new(exe.get_loader().clone(), ver, &mut ctx_obj, stack_len);
                 vm.registers[1] = ebpf::MM_INPUT_START;
+                let t0 = Instant::now();
                 let (_, res) = vm.execute_program(exe, &mut ExecutionMode::Jit, &mut call_frames);
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
                 res.unwrap();
-            }
+                dt
+            };
+            let code_after_cold = exe
+                .get_compiled_program()
+                .map_or(0, |p| p.machine_code_length());
             let t0 = Instant::now();
             for _ in 0..iters {
                 ctx_obj.remaining = budget;
@@ -588,15 +595,42 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
                 let (_, res) = vm.execute_program(exe, &mut ExecutionMode::Jit, &mut call_frames);
                 res.unwrap();
             }
-            t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+            let warm_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            let code_after_warm = exe
+                .get_compiled_program()
+                .map_or(0, |p| p.machine_code_length());
+            (cold_us, warm_us, code_after_cold, code_after_warm)
         };
 
-        let _lean_exec_us = if !cow { bench_exec(&exe_lean) } else { 0.0 };
-        let _lazy_exec_us = if !cow { bench_exec(&exe_lazy) } else { 0.0 };
+        let (_, _lean_exec_us, _, _) = if !cow { bench_exec(&exe_lean) } else { (0.0, 0.0, 0, 0) };
+        // Measure fresh cold lazy 1st execution vs warm cached lazy execution on a clean Executable
+        let (_lazy_cold_us, _lazy_exec_us, _lazy_code_cold, _lazy_code_warm) = if !cow {
+            let exe_lazy_fresh = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
+            exe_lazy_fresh.verify::<RequisiteVerifier>().unwrap();
+            exe_lazy_fresh.jit_compile_lean_lazy().unwrap();
+            bench_exec(&exe_lazy_fresh)
+        } else {
+            (0.0, 0.0, 0, 0)
+        };
+        if !cow {
+            assert_eq!(
+                _lazy_code_warm, _lazy_code_cold,
+                "lazy warm replay compiled extra bytes on {}",
+                name
+            );
+            assert!(
+                _lazy_exec_us < _lazy_cold_us,
+                "sanity check failed on {}: lazy warm ({:.1}us) must be faster than cold 1st exec ({:.1}us)",
+                name,
+                _lazy_exec_us,
+                _lazy_cold_us
+            );
+        }
 
         #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
         {
             let lean_exec_us = _lean_exec_us;
+            let lazy_cold_us = _lazy_cold_us;
             let lazy_exec_us = _lazy_exec_us;
             let exe_agave = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
             exe_agave.verify::<RequisiteVerifier>().unwrap();
@@ -610,12 +644,13 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
                 (cus_i, ret_i, pc_i, &state_i),
                 "agave mismatch on {name}"
             );
-            let agave_exec_us = if !cow { bench_exec(&exe_agave) } else { 0.0 };
+            let (_, agave_exec_us, _, _) = if !cow { bench_exec(&exe_agave) } else { (0.0, 0.0, 0, 0) };
             if !cow {
                 println!(
-                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us ({:.2}x) lazy={lazy_exec_us:.1}us ({:.2}x)",
+                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us ({:.2}x) lazy_cold={lazy_cold_us:.1}us -> lazy_warm={lazy_exec_us:.1}us ({:.2}x vs agave, {:.2}x warm/cold)",
                     agave_exec_us / lean_exec_us,
                     agave_exec_us / lazy_exec_us,
+                    lazy_cold_us / lazy_exec_us,
                 );
             } else {
                 println!(
@@ -626,7 +661,7 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
         #[cfg(not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")))]
         {
             println!(
-                "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | bit-exact PASS"
+                "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | lazy_cold={_lazy_cold_us:.1}us -> lazy_warm={_lazy_exec_us:.1}us | bit-exact PASS"
             );
         }
     }
@@ -679,7 +714,7 @@ fn bench_compute_and_call_loops() {
             ..Config::default()
         };
         let loader = Arc::new(BuiltinProgram::<TestContextObject>::new_loader(config));
-        let run_bench = |mode_tag: u8| -> (u64, u64, f64) {
+        let run_bench = |mode_tag: u8| -> (u64, u64, f64, f64, usize, usize) {
             let exe = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
             exe.verify::<RequisiteVerifier>().unwrap();
             match mode_tag {
@@ -702,13 +737,18 @@ fn bench_compute_and_call_loops() {
             let mut ctx_obj = TestContextObject::new(budget);
             ctx_obj.memory_mapping = unsafe { MemoryMapping::new(regions, cfg, ver).unwrap() };
             let mut call_frames = vec![CallFrame::default(); cfg.max_call_depth];
-            // Warmup (also triggers lazy compilation on first run)
-            let (cu, ret) = {
+            // Cold 1st execution (compiles lazy blocks on first run)
+            let (cu, ret, cold_us) = {
                 ctx_obj.remaining = budget;
                 let mut vm = EbpfVm::new(loader.clone(), ver, &mut ctx_obj, stack_len);
+                let t0 = Instant::now();
                 let (c, r) = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut call_frames);
-                (c, r.unwrap())
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
+                (c, r.unwrap(), dt)
             };
+            let code_cold = exe
+                .get_compiled_program()
+                .map_or(0, |p| p.machine_code_length());
             let iters: usize = if cfg!(all(target_arch = "x86_64", unix)) {
                 50
             } else {
@@ -721,26 +761,50 @@ fn bench_compute_and_call_loops() {
                 let (_, r) = vm.execute_program(&exe, &mut ExecutionMode::Jit, &mut call_frames);
                 r.unwrap();
             }
-            (cu, ret, t0.elapsed().as_secs_f64() * 1e6 / (iters as f64))
+            let warm_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            let code_warm = exe
+                .get_compiled_program()
+                .map_or(0, |p| p.machine_code_length());
+            (cu, ret, cold_us, warm_us, code_cold, code_warm)
         };
 
-        let (cu_e, ret_e, us_e) = run_bench(0);
-        let (cu_z, ret_z, us_z) = run_bench(1);
-        assert_eq!((cu_e, ret_e), (cu_z, ret_z), "eager vs lazy mismatch on {name}");
+        let (cu_e, ret_e, _, us_e, _, _) = run_bench(0);
+        let (cu_z, ret_z, cold_z, us_z, code_z_cold, code_z_warm) = run_bench(1);
+        assert_eq!(
+            (cu_e, ret_e),
+            (cu_z, ret_z),
+            "eager vs lazy mismatch on {}",
+            name
+        );
+        assert_eq!(
+            code_z_warm,
+            code_z_cold,
+            "warm lazy replay compiled extra code on {}",
+            name
+        );
+        assert!(
+            us_z < cold_z,
+            "sanity check failed on {}: lazy warm ({:.1}us) must be faster than cold 1st exec ({:.1}us)",
+            name,
+            us_z,
+            cold_z
+        );
         #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
         {
-            let (cu_a, ret_a, us_a) = run_bench(2);
+            let (cu_a, ret_a, _, us_a, _, _) = run_bench(2);
             assert_eq!((cu_e, ret_e), (cu_a, ret_a), "lean vs agave mismatch on {name}");
             println!(
-                "[EXEC_LOOP] {name:<28} | CUs={cu_a} | Agave={us_a:.1}us | Lean-Eager={us_e:.1}us ({:.2}x) | Lean-Lazy={us_z:.1}us ({:.2}x)",
+                "[EXEC_LOOP] {name:<28} | CUs={cu_a} | Agave={us_a:.1}us | Lean-Eager={us_e:.1}us ({:.2}x) | lazy_cold={cold_z:.1}us -> lazy_warm={us_z:.1}us ({:.2}x vs agave, {:.2}x warm/cold)",
                 us_a / us_e,
                 us_a / us_z,
+                cold_z / us_z,
             );
         }
         #[cfg(not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")))]
         {
             println!(
-                "[EXEC_LOOP] {name:<28} | CUs={cu_e} | Lean-Eager={us_e:.1}us | Lean-Lazy={us_z:.1}us | bit-exact PASS"
+                "[EXEC_LOOP] {name:<28} | CUs={cu_e} | Lean-Eager={us_e:.1}us | lazy_cold={cold_z:.1}us -> lazy_warm={us_z:.1}us ({:.2}x warm/cold) | bit-exact PASS",
+                cold_z / us_z,
             );
         }
     }
