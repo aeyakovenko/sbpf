@@ -437,7 +437,8 @@ impl<C: ContextObject> Executable<C> {
     /// - `agave`: stock `solana-sbpf` x86-64 JIT (`src/jit.rs`)
     #[cfg(any(
         all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-        feature = "lean-jit"
+        feature = "lean-jit",
+        feature = "trjitt-jit"
     ))]
     pub fn jit_compile(&self) -> Result<(), EbpfError> {
         #[cfg(feature = "lean-jit")]
@@ -445,6 +446,16 @@ impl<C: ContextObject> Executable<C> {
             match crate::lean_jit::active_backend() {
                 crate::lean_jit::JitBackend::Lean => return self.jit_compile_lean(),
                 crate::lean_jit::JitBackend::LeanLazy => return self.jit_compile_lean_lazy(),
+                crate::lean_jit::JitBackend::Trjitt => {
+                    #[cfg(feature = "trjitt-jit")]
+                    {
+                        return self.jit_compile_trjitt();
+                    }
+                    #[cfg(not(feature = "trjitt-jit"))]
+                    {
+                        panic!("SBPF_JIT_BACKEND=trjitt requires the `trjitt-jit` feature");
+                    }
+                }
                 crate::lean_jit::JitBackend::Agave => {
                     #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
                     {
@@ -463,8 +474,31 @@ impl<C: ContextObject> Executable<C> {
         }
         #[cfg(not(feature = "lean-jit"))]
         {
-            self.jit_compile_agave()
+            #[cfg(feature = "trjitt-jit")]
+            if crate::trjitt_jit::selected_by_env() {
+                return self.jit_compile_trjitt();
+            }
+            #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+            {
+                return self.jit_compile_agave();
+            }
+            #[allow(unreachable_code)]
+            Err(EbpfError::JitNotCompiled)
         }
+    }
+
+    /// Explicitly JIT compile using the trjitt backend (shared library named by `TRJITT_LIB`).
+    #[cfg(feature = "trjitt-jit")]
+    pub fn jit_compile_trjitt(&self) -> Result<(), EbpfError> {
+        let compiled = Arc::new(JitProgram::from_trjitt(
+            crate::trjitt_jit::TrjittJitProgram::compile(self)?,
+        ));
+        let mut guard = self
+            .compiled_program
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(compiled);
+        Ok(())
     }
 
     /// Explicitly JIT compile using the `lean-svm-jit` eager x86-64 backend.

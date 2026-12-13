@@ -443,7 +443,8 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
 
                 #[cfg(any(
                     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-                    feature = "lean-jit"
+                    feature = "lean-jit",
+                    feature = "trjitt-jit"
                 ))]
                 ExecutionMode::PreferJit => {
                     if let Some(compiled_program) = executable.get_compiled_program() {
@@ -451,6 +452,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                         #[cfg(feature = "lean-jit")]
                         if let Some(lean) = compiled_program.as_lean() {
                             break 'execute lean.invoke(executable, self, self.registers);
+                        }
+                        #[cfg(feature = "trjitt-jit")]
+                        if let Some(trjitt) = compiled_program.as_trjitt() {
+                            break 'execute trjitt.invoke(executable, self, self.registers);
                         }
                         #[cfg(all(
                             feature = "jit",
@@ -466,13 +471,15 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 }
                 #[cfg(not(any(
                     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-                    feature = "lean-jit"
+                    feature = "lean-jit",
+                    feature = "trjitt-jit"
                 )))]
                 ExecutionMode::PreferJit => {}
 
                 #[cfg(any(
                     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-                    feature = "lean-jit"
+                    feature = "lean-jit",
+                    feature = "trjitt-jit"
                 ))]
                 ExecutionMode::Jit => {
                     let Some(compiled_program) = executable.get_compiled_program() else {
@@ -482,6 +489,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                     #[cfg(feature = "lean-jit")]
                     if let Some(lean) = compiled_program.as_lean() {
                         break 'execute lean.invoke(executable, self, self.registers);
+                    }
+                    #[cfg(feature = "trjitt-jit")]
+                    if let Some(trjitt) = compiled_program.as_trjitt() {
+                        break 'execute trjitt.invoke(executable, self, self.registers);
                     }
                     #[cfg(all(
                         feature = "jit",
@@ -502,7 +513,8 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 }
                 #[cfg(not(any(
                     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-                    feature = "lean-jit"
+                    feature = "lean-jit",
+                    feature = "trjitt-jit"
                 )))]
                 ExecutionMode::Jit => return (0, ProgramResult::Err(EbpfError::JitNotCompiled)),
             }

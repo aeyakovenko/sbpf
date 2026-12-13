@@ -2,7 +2,8 @@
 #![allow(clippy::arithmetic_side_effects)]
 #![cfg(any(
     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-    feature = "lean-jit"
+    feature = "lean-jit",
+    feature = "trjitt-jit"
 ))]
 
 // Copyright 2020 Solana Maintainers <maintainers@solana.com>
