@@ -15,16 +15,17 @@
 //! # What the native context can express
 //!
 //! The emitted code addresses exactly four flat regions (rodata, stack at `MM_STACK_START`,
-//! heap at `MM_HEAP_START`, input at `MM_INPUT_START`), with stack/heap/input writable and
-//! rodata read-only, a fixed call depth of 64 frames of 4096 bytes, and it reports an exit
-//! code, the registers and the remaining compute units. It does not report the halting pc,
-//! the faulting address of an access violation, or whether exit code 2 was a division by zero
-//! or a signed division overflow. Consequences, applied here without guessing:
+//! heap at `MM_HEAP_START`, input at `MM_INPUT_START`), rodata read-only and stack/heap/input
+//! each writable or read-only, a fixed call depth of 64 frames of 4096 bytes, and it reports an exit
+//! code, the registers, the remaining compute units and the pc of the halting instruction. It
+//! does not report the faulting address of an access violation, or whether exit code 2 was a
+//! division by zero or a signed division overflow. Consequences, applied here without guessing:
 //!
 //! - A [`MemoryMapping`] that does not fit the four flat regions (more regions, a region not at
-//!   its slot base, a read-only stack/heap/input, an access-violation handler payload) is not
+//!   its slot base, an access-violation handler payload) is not
 //!   executed: the result is [`EbpfError::InvalidMemoryRegion`] with the offending index.
-//! - The final pc (`registers[11]`) is set to [`UNKNOWN_PC`].
+//! - The final pc (`registers[11]`) is the native `halt_pc`; it is [`UNKNOWN_PC`] when the
+//!   library did not write it or the halt lies in the callx re-basing prefix.
 //! - Exit code 3 becomes [`EbpfError::AccessViolation`] with address and length 0 and the
 //!   region name `"unknown"`; exit code 2 becomes [`EbpfError::DivideByZero`].
 
@@ -43,8 +44,7 @@ use crate::{
     vm::{ContextObject, EbpfVm},
 };
 
-/// Value written to `registers[11]` after a trjitt execution: the native ABI does not
-/// report the pc the program halted at.
+/// Value written to `registers[11]` when a trjitt execution has no halting pc to report.
 pub const UNKNOWN_PC: u64 = u64::MAX;
 
 const EXIT_OK: u32 = 0;
@@ -60,7 +60,7 @@ const EXIT_SYSCALL_ABORT: u32 = 7;
 const TRJITT_MAX_CALL_DEPTH: usize = 64;
 const TRJITT_STACK_FRAME_SIZE: usize = 4096;
 
-/// `struct TrjittNativeCtx` from `include/trjitt_host.h` (`0xC0` bytes).
+/// `struct TrjittNativeCtx` from `include/trjitt_host.h` (`0xF8` bytes).
 #[repr(C)]
 struct TrjittNativeCtx {
     regs: [u64; 11],
@@ -78,13 +78,26 @@ struct TrjittNativeCtx {
     rodata_vaddr: u64,
     syscall_trampoline: Option<unsafe extern "C" fn(*mut TrjittNativeCtx) -> i64>,
     user_data: *mut c_void,
+    /// Written by the native code on every halt: the pc of the instruction that halted.
+    halt_pc: u64,
+    /// Store views: the region pointer, and the region length when it is writable, 0 when it is
+    /// read-only.
+    stack_wptr: *mut u8,
+    stack_wlen: u64,
+    heap_wptr: *mut u8,
+    heap_wlen: u64,
+    input_wptr: *mut u8,
+    input_wlen: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0xC0);
+const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0xF8);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, rodata_ptr) == 0x68);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, rodata_vaddr) == 0xA8);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, syscall_trampoline) == 0xB0);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, user_data) == 0xB8);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, halt_pc) == 0xC0);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, stack_wptr) == 0xC8);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, input_wlen) == 0xF0);
 
 #[repr(C)]
 struct TrjittHostProgram {
@@ -151,8 +164,10 @@ fn lib() -> &'static TrjittLib {
             let size = ctx_size();
             if size != std::mem::size_of::<TrjittNativeCtx>() as u64 {
                 panic!(
-                    "trjitt backend: TrjittNativeCtx is {} bytes in {}, expected 192",
-                    size, path
+                    "trjitt backend: TrjittNativeCtx is {} bytes in {}, expected {}",
+                    size,
+                    path,
+                    std::mem::size_of::<TrjittNativeCtx>()
                 );
             }
             TrjittLib {
@@ -181,6 +196,8 @@ fn map_version(ver: SBPFVersion) -> Option<u32> {
 pub struct TrjittJitProgram {
     prog: *mut TrjittHostProgram,
     code_len: usize,
+    /// Slots prepended by [`rebase_for_callx`]: trjitt's pcs are the executable's plus this.
+    pc_shift: u64,
 }
 
 // SAFETY: the compiled program is immutable after compilation and `trjitt_host_exec` only
@@ -326,6 +343,12 @@ fn fill_regions(
     ctx.heap_len = 0;
     ctx.input_ptr = std::ptr::null_mut();
     ctx.input_len = 0;
+    ctx.stack_wptr = std::ptr::null_mut();
+    ctx.stack_wlen = 0;
+    ctx.heap_wptr = std::ptr::null_mut();
+    ctx.heap_wlen = 0;
+    ctx.input_wptr = std::ptr::null_mut();
+    ctx.input_wlen = 0;
     ctx.rodata_vaddr = if lower_rodata {
         ebpf::MM_RODATA_START
     } else {
@@ -359,17 +382,38 @@ fn fill_regions(
             ctx.rodata_vaddr = start;
             continue;
         }
-        let (base, p, l) = match slot {
-            2 => (ebpf::MM_STACK_START, &mut ctx.stack_ptr, &mut ctx.stack_len),
-            3 => (ebpf::MM_HEAP_START, &mut ctx.heap_ptr, &mut ctx.heap_len),
-            4 => (ebpf::MM_INPUT_START, &mut ctx.input_ptr, &mut ctx.input_len),
+        let (base, p, l, wp, wl) = match slot {
+            2 => (
+                ebpf::MM_STACK_START,
+                &mut ctx.stack_ptr,
+                &mut ctx.stack_len,
+                &mut ctx.stack_wptr,
+                &mut ctx.stack_wlen,
+            ),
+            3 => (
+                ebpf::MM_HEAP_START,
+                &mut ctx.heap_ptr,
+                &mut ctx.heap_len,
+                &mut ctx.heap_wptr,
+                &mut ctx.heap_wlen,
+            ),
+            4 => (
+                ebpf::MM_INPUT_START,
+                &mut ctx.input_ptr,
+                &mut ctx.input_len,
+                &mut ctx.input_wptr,
+                &mut ctx.input_wlen,
+            ),
             _ => return Err(i),
         };
-        if start != base || !writable {
+        // One region per 4 GiB slot, starting at the slot base (trjitt's region model).
+        if start != base || len > 1u64 << ebpf::VIRTUAL_ADDRESS_BITS {
             return Err(i);
         }
         *p = ptr;
         *l = len;
+        *wp = ptr;
+        *wl = if writable { len } else { 0 };
     }
     Ok(())
 }
@@ -453,7 +497,11 @@ impl TrjittJitProgram {
             });
         }
         let code_len = unsafe { (lib.code_len)(prog) } as usize;
-        Ok(Self { prog, code_len })
+        Ok(Self {
+            prog,
+            code_len,
+            pc_shift: pad_slots as u64,
+        })
     }
 
     /// Length of the emitted host machine code in bytes.
@@ -496,6 +544,13 @@ impl TrjittJitProgram {
             rodata_vaddr: 0,
             syscall_trampoline: Some(syscall_trampoline::<C>),
             user_data: std::ptr::null_mut(),
+            halt_pc: UNKNOWN_PC,
+            stack_wptr: std::ptr::null_mut(),
+            stack_wlen: 0,
+            heap_wptr: std::ptr::null_mut(),
+            heap_wlen: 0,
+            input_wptr: std::ptr::null_mut(),
+            input_wlen: 0,
         };
         ctx.regs.copy_from_slice(&registers[0..11]);
         if let Err(index) = fill_regions(&mut ctx, vm.memory(), lower_rodata) {
@@ -519,7 +574,11 @@ impl TrjittJitProgram {
         }
 
         vm.registers[0..11].copy_from_slice(&ctx.regs);
-        vm.registers[11] = UNKNOWN_PC;
+        // A halt inside the callx re-basing prefix has no pc in the executable.
+        vm.registers[11] = match ctx.halt_pc.checked_sub(self.pc_shift) {
+            Some(pc) if ctx.halt_pc != UNKNOWN_PC => pc,
+            _ => UNKNOWN_PC,
+        };
         vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
         vm.program_result = match ctx.exit_code {
             EXIT_OK => ProgramResult::Ok(ctx.regs[0]),
