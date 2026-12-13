@@ -42,10 +42,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 libc = { version = "0.2" }
 
 [features]
-default = ["jit", "lean-jit"]
+default = ["jit", "lean-jit", "trjitt-jit"]
 jit = []
 jit-enable-host-stack-frames = ["jit"]
 lean-jit = ["dep:lean-svm-jit"]
+trjitt-jit = []
 fuzzer-not-safe-for-production = ["arbitrary"]
 tracer = []
 debugger = ["dep:gdbstub"]

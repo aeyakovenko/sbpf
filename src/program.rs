@@ -393,6 +393,8 @@ enum JitProgramInner {
     },
     #[cfg(feature = "lean-jit")]
     Lean(crate::lean_jit::LeanJitProgram),
+    #[cfg(feature = "trjitt-jit")]
+    Trjitt(crate::trjitt_jit::TrjittJitProgram),
 }
 
 /// A ready-to-execute JIT program.
@@ -411,12 +413,29 @@ impl JitProgram {
         }
     }
 
+    /// Wrap a compiled `trjitt` program as a [`JitProgram`].
+    #[cfg(feature = "trjitt-jit")]
+    pub(crate) fn from_trjitt(program: crate::trjitt_jit::TrjittJitProgram) -> Self {
+        Self {
+            inner: JitProgramInner::Trjitt(program),
+        }
+    }
+
+    /// Borrow the underlying `trjitt` program if compiled with the `trjitt` backend.
+    #[cfg(feature = "trjitt-jit")]
+    pub(crate) fn as_trjitt(&self) -> Option<&crate::trjitt_jit::TrjittJitProgram> {
+        match &self.inner {
+            JitProgramInner::Trjitt(program) => Some(program),
+            _ => None,
+        }
+    }
+
     /// Borrow the underlying `lean-svm-jit` program if compiled with the `lean-jit` backend.
     #[cfg(feature = "lean-jit")]
     pub(crate) fn as_lean(&self) -> Option<&crate::lean_jit::LeanJitProgram> {
         match &self.inner {
             JitProgramInner::Lean(program) => Some(program),
-            JitProgramInner::Legacy { .. } => None,
+            _ => None,
         }
     }
 
@@ -433,6 +452,8 @@ impl JitProgram {
             },
             #[cfg(feature = "lean-jit")]
             JitProgramInner::Lean(_) => &[],
+            #[cfg(feature = "trjitt-jit")]
+            JitProgramInner::Trjitt(_) => &[],
         }
     }
 
@@ -443,6 +464,8 @@ impl JitProgram {
             JitProgramInner::Legacy { text_section, .. } => text_section,
             #[cfg(feature = "lean-jit")]
             JitProgramInner::Lean(program) => program.machine_code_bytes(),
+            #[cfg(feature = "trjitt-jit")]
+            JitProgramInner::Trjitt(program) => program.machine_code_bytes(),
         }
     }
 
@@ -452,6 +475,8 @@ impl JitProgram {
             JitProgramInner::Legacy { text_section, .. } => text_section.len(),
             #[cfg(feature = "lean-jit")]
             JitProgramInner::Lean(program) => program.machine_code_length(),
+            #[cfg(feature = "trjitt-jit")]
+            JitProgramInner::Trjitt(program) => program.machine_code_length(),
         }
     }
 
@@ -461,6 +486,8 @@ impl JitProgram {
             JitProgramInner::Legacy { text_section, .. } => text_section.mapped_len(),
             #[cfg(feature = "lean-jit")]
             JitProgramInner::Lean(program) => program.mem_size(),
+            #[cfg(feature = "trjitt-jit")]
+            JitProgramInner::Trjitt(program) => program.mem_size(),
         }
     }
 
@@ -470,6 +497,8 @@ impl JitProgram {
             JitProgramInner::Legacy { .. } => 0,
             #[cfg(feature = "lean-jit")]
             JitProgramInner::Lean(program) => program.lazy_batch_count(),
+            #[cfg(feature = "trjitt-jit")]
+            JitProgramInner::Trjitt(_) => 0,
         }
     }
 }

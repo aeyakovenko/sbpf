@@ -2,7 +2,8 @@
 #![allow(clippy::arithmetic_side_effects)]
 #![cfg(any(
     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-    feature = "lean-jit"
+    feature = "lean-jit",
+    feature = "trjitt-jit"
 ))]
 
 // Copyright 2020 Solana Maintainers <maintainers@solana.com>
@@ -17,7 +18,11 @@ extern crate solana_sbpf;
 extern crate thiserror;
 
 use byteorder::{ByteOrder, LittleEndian};
-#[cfg(any(all(not(windows), target_arch = "x86_64"), feature = "lean-jit"))]
+#[cfg(any(
+    all(not(windows), target_arch = "x86_64"),
+    feature = "lean-jit",
+    feature = "trjitt-jit"
+))]
 use rand::{rngs::SmallRng, RngCore, SeedableRng};
 use solana_sbpf::{
     assembler::assemble,
@@ -3789,7 +3794,8 @@ fn test_tcp_sack_nomatch() {
 
 #[cfg(any(
     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-    feature = "lean-jit"
+    feature = "lean-jit",
+    feature = "trjitt-jit"
 ))]
 fn execute_generated_program(prog: &[u8]) -> bool {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
@@ -3869,7 +3875,11 @@ fn execute_generated_program(prog: &[u8]) -> bool {
     true
 }
 
-#[cfg(any(all(not(windows), target_arch = "x86_64"), feature = "lean-jit"))]
+#[cfg(any(
+    all(not(windows), target_arch = "x86_64"),
+    feature = "lean-jit",
+    feature = "trjitt-jit"
+))]
 #[test]
 fn test_total_chaos() {
     let instruction_count = 6;
@@ -4794,7 +4804,8 @@ fn test_entrypoint_in_lddw() {
 
 #[cfg(any(
     all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-    feature = "lean-jit"
+    feature = "lean-jit",
+    feature = "trjitt-jit"
 ))]
 #[test]
 fn test_max_call_depth_zero() {

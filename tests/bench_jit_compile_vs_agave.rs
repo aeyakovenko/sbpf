@@ -181,6 +181,24 @@ fn run_case(name: &str, executable: &Executable<TestContextObject>, warmup: usiz
     let text_len = executable.get_text_bytes().1.len();
     let num_insns = text_len / 8;
 
+    // trjitt is loaded at runtime; it joins the comparison when its library is named.
+    #[cfg(feature = "trjitt-jit")]
+    if std::env::var_os("TRJITT_LIB").is_some() {
+        let (trjitt_dt, trjitt_code, _) =
+            measure_compile(executable, warmup.min(1), iters.min(3), |e| {
+                e.jit_compile_trjitt().unwrap()
+            });
+        println!(
+            "[JIT_COMPILE] {:<22} | text={:>7}B ({:>7} insns) | trjitt={:>9} ({:>7.2} MiB/s, code={:>9}B)",
+            name,
+            text_len,
+            num_insns,
+            fmt_dur(trjitt_dt),
+            mib_per_sec(text_len, trjitt_dt),
+            trjitt_code,
+        );
+    }
+
     let (lean_eager_dt, lean_eager_code, _lean_eager_mem) =
         measure_compile(executable, warmup, iters, |e| e.jit_compile_lean().unwrap());
     let (lean_lazy_dt, _lean_lazy_code, lean_lazy_mem) =
@@ -297,12 +315,13 @@ fn bench_executable_jit_compile_agave_vs_lean() {
         3,
     );
 
-    bench_mainnet_fixture_elfs("/tmp/pump.bin", &[
+    let dir = std::env::var("MAINNET_FIXTURE_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    bench_mainnet_fixture_elfs(&format!("{}/pump.bin", dir), &[
         ("mainnet_pump_fun", 0),
         ("mainnet_ata", 1),
         ("mainnet_spl_token", 2),
     ]);
-    bench_mainnet_fixture_elfs("/tmp/jup6.bin", &[
+    bench_mainnet_fixture_elfs(&format!("{}/jup6.bin", dir), &[
         ("mainnet_jupiter_v6", 0),
         ("mainnet_manifest_v3", 3),
         ("mainnet_token_2022", 4),

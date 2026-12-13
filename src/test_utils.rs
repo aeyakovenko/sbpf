@@ -406,7 +406,8 @@ macro_rules! test_interpreter_and_jit {
         };
         #[cfg(any(
             all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"),
-            feature = "lean-jit"
+            feature = "lean-jit",
+            feature = "trjitt-jit"
         ))]
         {
             context_object.remaining = original_budget;

@@ -406,6 +406,8 @@ enum Backend {
     Agave,
     LeanEager,
     LeanLazy,
+    #[cfg(feature = "trjitt-jit")]
+    Trjitt,
 }
 
 impl Backend {
@@ -416,6 +418,8 @@ impl Backend {
             Backend::Agave => "Agave",
             Backend::LeanEager => "Lean-Eager",
             Backend::LeanLazy => "Lean-Lazy",
+            #[cfg(feature = "trjitt-jit")]
+            Backend::Trjitt => "trjitt",
         }
     }
     fn exec_mode(self) -> ExecutionMode {
@@ -468,6 +472,8 @@ impl SbpfTxRunner {
                 Backend::Agave => exe.jit_compile_agave().expect("agave jit_compile"),
                 Backend::LeanEager => exe.jit_compile_lean().expect("lean jit_compile"),
                 Backend::LeanLazy => exe.jit_compile_lean_lazy().expect("lean lazy jit_compile"),
+                #[cfg(feature = "trjitt-jit")]
+                Backend::Trjitt => exe.jit_compile_trjitt().expect("trjitt jit_compile"),
             }
         }
         let compile_dur = t_comp0.elapsed();
@@ -1018,11 +1024,14 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
     }
     let fix = load_fixture(path);
     let total_elf_kb: usize = fix.programs.iter().map(|(_, e)| e.len()).sum::<usize>() / 1024;
-    let warm_iters = if cfg!(all(target_arch = "x86_64", unix)) {
-        100
-    } else {
-        3
-    };
+    let warm_iters = std::env::var("MAINNET_WARM_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if cfg!(all(target_arch = "x86_64", unix)) {
+            100
+        } else {
+            3
+        });
     println!();
     println!("================================================================================");
     println!(
@@ -1042,15 +1051,32 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
     );
     println!("================================================================================");
 
-    // Reference ground truth from Interpreter (1 iter)
-    let (cu_ref, digest_ref, _, _, _, _, _, _, _, _) =
-        bench_backend(label, &fix, Backend::Interpreted, Some(expected_cu), None, 1);
+    // Reference ground truth from the interpreter (also timed, as the baseline row).
+    let (cu_ref, digest_ref, _, _, _, _, ref_warm_mean_us, ref_warm_med_us, _, _) =
+        bench_backend(label, &fix, Backend::Interpreted, Some(expected_cu), None, warm_iters);
+    println!(
+        "[MAINNET_SBPF] {:<10} | {:<11} | CUs={} | digest={:02x}{:02x}{:02x}{:02x} | warm_mean={:6.1}us warm_med={:6.1}us",
+        label,
+        Backend::Interpreted.name(),
+        cu_ref,
+        digest_ref[0],
+        digest_ref[1],
+        digest_ref[2],
+        digest_ref[3],
+        ref_warm_mean_us,
+        ref_warm_med_us,
+    );
 
     let mut backends = Vec::new();
     #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
     backends.push(Backend::Agave);
     backends.push(Backend::LeanEager);
     backends.push(Backend::LeanLazy);
+    // trjitt is loaded at runtime; it joins the comparison when its library is named.
+    #[cfg(feature = "trjitt-jit")]
+    if std::env::var_os("TRJITT_LIB").is_some() {
+        backends.push(Backend::Trjitt);
+    }
 
     for b in backends {
         let (
@@ -1093,6 +1119,7 @@ fn run_fixture(label: &str, path: &Path, expected_cu: u64) {
 
 #[test]
 fn bench_mainnet_pump_and_jup_on_sbpf() {
-    run_fixture("Pump.fun", Path::new("/tmp/pump.bin"), 61_190);
-    run_fixture("Jupiter_v6", Path::new("/tmp/jup6.bin"), 97_094);
+    let dir = std::env::var("MAINNET_FIXTURE_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    run_fixture("Pump.fun", &Path::new(&dir).join("pump.bin"), 61_190);
+    run_fixture("Jupiter_v6", &Path::new(&dir).join("jup6.bin"), 97_094);
 }
