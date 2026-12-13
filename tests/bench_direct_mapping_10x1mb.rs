@@ -646,9 +646,35 @@ fn test_and_bench_direct_mapping_10_accounts_1mb_each() {
                 "agave mismatch on {name}"
             );
             let (_, agave_exec_us, _, _) = if !cow { bench_exec(&exe_agave) } else { (0.0, 0.0, 0, 0) };
+            #[cfg(feature = "trjitt-jit")]
+            let trjitt_info = if std::env::var_os("TRJITT_LIB").is_some() {
+                let exe_trjitt = assemble::<TestContextObject>(asm, loader.clone()).unwrap();
+                exe_trjitt.verify::<RequisiteVerifier>().unwrap();
+                let t_ct = Instant::now();
+                exe_trjitt.jit_compile_trjitt().unwrap();
+                let comp_trjitt_us = t_ct.elapsed().as_secs_f64() * 1e6;
+                let (cus_t, ret_t, pc_t, state_t, _) =
+                    run_once(&exe_trjitt, ExecutionMode::Jit, acct_size, budget, cow);
+                assert_eq!(
+                    (cus_t, ret_t, pc_t, &state_t),
+                    (cus_i, ret_i, pc_i, &state_i),
+                    "trjitt mismatch on {name}"
+                );
+                let (_, trjitt_exec_us, _, _) = if !cow { bench_exec(&exe_trjitt) } else { (0.0, 0.0, 0, 0) };
+                Some((comp_trjitt_us, trjitt_exec_us))
+            } else {
+                None
+            };
+            #[cfg(not(feature = "trjitt-jit"))]
+            let trjitt_info: Option<(f64, f64)> = None;
             if !cow {
+                let trjitt_str = if let Some((ct, et)) = trjitt_info {
+                    format!(" | trjitt_compile={ct:.1}us trjitt_exec={et:.1}us ({:.2}x vs agave)", agave_exec_us / et)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us ({:.2}x) lazy_cold={lazy_cold_us:.1}us -> lazy_warm={lazy_exec_us:.1}us ({:.2}x vs agave, {:.2}x warm/cold)",
+                    "[APPLES-TO-APPLES DIRECT-MAP] {name} | CUs={cus_i} | slow_fallbacks={slow_l}/{mem_ops} (inline_hit={hit_pct:.2}%) | compile: agave={comp_agave_us:.1}us lean={comp_lean_us:.1}us lazy={comp_lazy_us:.1}us | exec: agave={agave_exec_us:.1}us lean={lean_exec_us:.1}us ({:.2}x) lazy_cold={lazy_cold_us:.1}us -> lazy_warm={lazy_exec_us:.1}us ({:.2}x vs agave, {:.2}x warm/cold){trjitt_str}",
                     agave_exec_us / lean_exec_us,
                     agave_exec_us / lazy_exec_us,
                     lazy_cold_us / lazy_exec_us,
@@ -723,6 +749,8 @@ fn bench_compute_and_call_loops() {
                 1 => exe.jit_compile_lean_lazy().unwrap(),
                 #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
                 2 => exe.jit_compile_agave().unwrap(),
+                #[cfg(feature = "trjitt-jit")]
+                3 => exe.jit_compile_trjitt().unwrap(),
                 _ => exe.jit_compile_lean().unwrap(),
             }
             let cfg = exe.get_config();
@@ -795,8 +823,18 @@ fn bench_compute_and_call_loops() {
         {
             let (cu_a, ret_a, _, us_a, _, _) = run_bench(2);
             assert_eq!((cu_e, ret_e), (cu_a, ret_a), "lean vs agave mismatch on {name}");
+            #[cfg(feature = "trjitt-jit")]
+            let trjitt_str = if std::env::var_os("TRJITT_LIB").is_some() {
+                let (cu_t, ret_t, _, us_t, _, _) = run_bench(3);
+                assert_eq!((cu_t, ret_t), (cu_a, ret_a), "trjitt vs agave mismatch on {name}");
+                format!(" | trjitt={us_t:.1}us ({:.2}x vs agave)", us_a / us_t)
+            } else {
+                String::new()
+            };
+            #[cfg(not(feature = "trjitt-jit"))]
+            let trjitt_str = String::new();
             println!(
-                "[EXEC_LOOP] {name:<28} | CUs={cu_a} | Agave={us_a:.1}us | Lean-Eager={us_e:.1}us ({:.2}x) | lazy_cold={cold_z:.1}us -> lazy_warm={us_z:.1}us ({:.2}x vs agave, {:.2}x warm/cold)",
+                "[EXEC_LOOP] {name:<28} | CUs={cu_a} | Agave={us_a:.1}us | Lean-Eager={us_e:.1}us ({:.2}x) | lazy_cold={cold_z:.1}us -> lazy_warm={us_z:.1}us ({:.2}x vs agave, {:.2}x warm/cold){trjitt_str}",
                 us_a / us_e,
                 us_a / us_z,
                 cold_z / us_z,

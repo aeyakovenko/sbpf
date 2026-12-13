@@ -6,39 +6,35 @@
 //! environment variable (`libleansvm_jit.{dylib,so}`, built by trjitt's `lake build
 //! libleansvm_jit`) through its host-embedding C ABI (`include/trjitt_host.h`):
 //!
-//! - `trjitt_host_compile(code, len, entry_pc, sbpf_ver, &prog)`: verify + optimize + emit;
+//! - `trjitt_host_compile_with_registries(code, len, entry_pc, sbpf_ver, cfg, sys_keys, sys_n, fn_pairs, fn_n, &prog)`: verify + resolve v0..v2 calls in Lean + optimize + emit;
 //! - `trjitt_host_exec(prog, ctx)`: run against a `TrjittNativeCtx` until the code returns;
 //! - `trjitt_host_free(prog)`.
 //!
 //! There is no silent fallback: selecting this backend without a loadable `TRJITT_LIB` panics.
 //!
-//! # What the native context can express
+//! # Native ABI (`include/trjitt_host.h`, `sizeof(TrjittNativeCtx) == 0x118`)
 //!
-//! The emitted code addresses exactly four flat regions (rodata, stack at `MM_STACK_START`,
-//! heap at `MM_HEAP_START`, input at `MM_INPUT_START`), rodata read-only and stack/heap/input
-//! each writable or read-only, a fixed call depth of 64 frames of 4096 bytes, and it reports an exit
-//! code, the registers, the remaining compute units and the pc of the halting instruction. It
-//! does not report the faulting address of an access violation, or whether exit code 2 was a
-//! division by zero or a signed division overflow. Consequences, applied here without guessing:
-//!
-//! - A [`MemoryMapping`] that does not fit the four flat regions (more regions, a region not at
-//!   its slot base, an access-violation handler payload) is not
-//!   executed: the result is [`EbpfError::InvalidMemoryRegion`] with the offending index.
-//! - The final pc (`registers[11]`) is the native `halt_pc`; it is [`UNKNOWN_PC`] when the
-//!   library did not write it or the halt lies in the callx re-basing prefix.
-//! - Exit code 3 becomes [`EbpfError::AccessViolation`] with address and length 0 and the
-//!   region name `"unknown"`; exit code 2 becomes [`EbpfError::DivideByZero`].
+//! - Fast-path flat region slots cover the four canonical regions (rodata, stack at `MM_STACK_START`,
+//!   heap at `MM_HEAP_START`, input at `MM_INPUT_START`) with per-region store views (`*_wptr`/`*_wlen`).
+//! - Multi-subregion (`direct_mapping`) and COW mappings are marshaled natively into the trailing
+//!   `TrjittExtRegion` descriptor table (`ext_regions_ptr`, `ext_regions_count`) without collapsing
+//!   `>= MM_INPUT_START` into a single contiguous buffer.
+//! - Compilation honors `Config` (`text_vaddr`, `max_call_depth`, `stack_frame_size`) directly via
+//!   `TrjittHostConfig` (no `callx` prefix re-basing).
+//! - Cold fault handlers report exact `(fault_vaddr, fault_len, fault_kind)` so `DivideOverflow` vs
+//!   `DivideByZero`, `UnsupportedInstruction` vs `CallOutsideTextSegment`, and exact
+//!   `AccessViolation` / `StackAccessViolation` details are translated 1:1.
 
 #![allow(clippy::arithmetic_side_effects)]
 
-use std::convert::{TryFrom, TryInto};
+use std::convert::TryFrom;
 use std::ffi::{c_void, CString};
 use std::sync::OnceLock;
 
 use crate::{
     ebpf,
     elf::Executable,
-    error::{EbpfError, ProgramResult},
+    error::{EbpfError, ProgramResult, StableResult},
     memory_region::{AccessType, MemoryMapping},
     program::{BuiltinFunction, SBPFVersion},
     vm::{ContextObject, EbpfVm},
@@ -56,11 +52,119 @@ const EXIT_INVALID_CALL: u32 = 5;
 const EXIT_OVERRUN: u32 = 6;
 const EXIT_SYSCALL_ABORT: u32 = 7;
 
-/// The call depth and frame size trjitt's emitted code is built for.
-const TRJITT_MAX_CALL_DEPTH: usize = 64;
-const TRJITT_STACK_FRAME_SIZE: usize = 4096;
+const FAULT_NONE: u32 = 0;
+const FAULT_LOAD_AV: u32 = 1;
+const FAULT_STORE_AV: u32 = 2;
+const FAULT_STACK_GAP_AV: u32 = 3;
+const FAULT_DIV_BY_ZERO: u32 = 4;
+const FAULT_DIV_OVERFLOW: u32 = 5;
+const FAULT_UNSUPPORTED_INSN: u32 = 6;
 
-/// `struct TrjittNativeCtx` from `include/trjitt_host.h` (`0xF8` bytes).
+const EXT_REGION_WRITABLE: u32 = 1 << 0;
+const EXT_REGION_COW: u32 = 1 << 1;
+
+const HOST_FLAG_EXEC_SEMANTICS: u32 = 1 << 0;
+
+/// `struct TrjittExtRegion` from `include/trjitt_host.h` (`0x20` bytes).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TrjittExtRegion {
+    vm_addr: u64,
+    len: u64,
+    host_ptr: *mut u8,
+    flags: u32,
+    region_index: u32,
+}
+
+/// Inline-first buffer for `TrjittExtRegion` descriptors: zero heap allocations and zero
+/// stack-zeroing overhead for up to 32 extended regions (covering 10x1MB `direct_mapping`),
+/// spilling to `Vec` only beyond 32.
+const EXT_INLINE_CAP: usize = 32;
+
+struct ExtRegionsBuf {
+    inline: [std::mem::MaybeUninit<TrjittExtRegion>; EXT_INLINE_CAP],
+    len: usize,
+    spill: Vec<TrjittExtRegion>,
+}
+
+impl ExtRegionsBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; EXT_INLINE_CAP],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+
+    #[inline]
+    fn inline_slice(&self) -> &[TrjittExtRegion] {
+        // SAFETY: `self.inline[..self.len]` is initialized before `self.len` is incremented.
+        unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<TrjittExtRegion>(), self.len) }
+    }
+
+    #[inline]
+    fn push(&mut self, region: TrjittExtRegion) {
+        if self.spill.is_empty() && self.len < EXT_INLINE_CAP {
+            self.inline[self.len].write(region);
+            self.len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.reserve(EXT_INLINE_CAP * 2);
+                // SAFETY: `self.inline[..self.len]` is initialized.
+                let init = unsafe {
+                    std::slice::from_raw_parts(
+                        self.inline.as_ptr().cast::<TrjittExtRegion>(),
+                        self.len,
+                    )
+                };
+                self.spill.extend_from_slice(init);
+            }
+            self.spill.push(region);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[TrjittExtRegion] {
+        if self.spill.is_empty() {
+            self.inline_slice()
+        } else {
+            &self.spill
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<TrjittExtRegion>() == 0x20);
+const _: () = assert!(std::mem::offset_of!(TrjittExtRegion, vm_addr) == 0x00);
+const _: () = assert!(std::mem::offset_of!(TrjittExtRegion, len) == 0x08);
+const _: () = assert!(std::mem::offset_of!(TrjittExtRegion, host_ptr) == 0x10);
+const _: () = assert!(std::mem::offset_of!(TrjittExtRegion, flags) == 0x18);
+const _: () = assert!(std::mem::offset_of!(TrjittExtRegion, region_index) == 0x1C);
+
+/// `struct TrjittHostConfig` from `include/trjitt_host.h` (`0x20` bytes).
+#[repr(C)]
+struct TrjittHostConfig {
+    text_vaddr: u64,
+    max_call_depth: u32,
+    stack_frame_size: u32,
+    enable_stack_frame_gaps: u32,
+    flags: u32,
+    reserved: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<TrjittHostConfig>() == 0x20);
+const _: () = assert!(std::mem::offset_of!(TrjittHostConfig, text_vaddr) == 0x00);
+const _: () = assert!(std::mem::offset_of!(TrjittHostConfig, max_call_depth) == 0x08);
+const _: () = assert!(std::mem::offset_of!(TrjittHostConfig, stack_frame_size) == 0x0C);
+const _: () = assert!(std::mem::offset_of!(TrjittHostConfig, enable_stack_frame_gaps) == 0x10);
+
+/// `struct TrjittNativeCtx` from `include/trjitt_host.h` (`0x118` bytes).
 #[repr(C)]
 struct TrjittNativeCtx {
     regs: [u64; 11],
@@ -88,9 +192,16 @@ struct TrjittNativeCtx {
     heap_wlen: u64,
     input_wptr: *mut u8,
     input_wlen: u64,
+    /// Extended fault details written on fault (zeroed on entry).
+    fault_vaddr: u64,
+    fault_len: u32,
+    fault_kind: u32,
+    /// Optional multi-region `direct_mapping` / COW table (NULL / 0 when unused).
+    ext_regions_ptr: *const TrjittExtRegion,
+    ext_regions_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0xF8);
+const _: () = assert!(std::mem::size_of::<TrjittNativeCtx>() == 0x118);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, rodata_ptr) == 0x68);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, rodata_vaddr) == 0xA8);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, syscall_trampoline) == 0xB0);
@@ -98,33 +209,71 @@ const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, user_data) == 0xB8);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, halt_pc) == 0xC0);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, stack_wptr) == 0xC8);
 const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, input_wlen) == 0xF0);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, fault_vaddr) == 0xF8);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, fault_len) == 0x100);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, fault_kind) == 0x104);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, ext_regions_ptr) == 0x108);
+const _: () = assert!(std::mem::offset_of!(TrjittNativeCtx, ext_regions_count) == 0x110);
 
 #[repr(C)]
 struct TrjittHostProgram {
     _opaque: [u8; 0],
 }
 
-type CompileFn = unsafe extern "C" fn(*const u8, u64, u64, u32, *mut *mut TrjittHostProgram) -> i64;
+type CompileWithRegistriesFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    u64,
+    u32,
+    *const TrjittHostConfig,
+    *const u32,
+    u64,
+    *const u32,
+    u64,
+    *mut *mut TrjittHostProgram,
+) -> i64;
 type CodeLenFn = unsafe extern "C" fn(*const TrjittHostProgram) -> u64;
+type CodePtrFn = unsafe extern "C" fn(*const TrjittHostProgram) -> *const u8;
 type ExecFn = unsafe extern "C" fn(*const TrjittHostProgram, *mut TrjittNativeCtx) -> i64;
 type FreeFn = unsafe extern "C" fn(*mut TrjittHostProgram);
 type CtxSizeFn = unsafe extern "C" fn() -> u64;
 
 struct TrjittLib {
-    compile: CompileFn,
+    compile_with_registries: CompileWithRegistriesFn,
     code_len: CodeLenFn,
+    code_ptr: CodePtrFn,
     exec: ExecFn,
+    exec_semantics: Option<ExecFn>,
     free: FreeFn,
 }
 
 static LIB: OnceLock<TrjittLib> = OnceLock::new();
 
-/// `true` when `SBPF_JIT_BACKEND=trjitt`.
+/// `true` when `SBPF_JIT_BACKEND=trjitt` or `SBPF_JIT_BACKEND=trjitt-sem`.
 pub fn selected_by_env() -> bool {
     static SELECTED: OnceLock<bool> = OnceLock::new();
     *SELECTED.get_or_init(|| {
         std::env::var("SBPF_JIT_BACKEND")
-            .map(|v| v.trim().eq_ignore_ascii_case("trjitt"))
+            .map(|v| {
+                let s = v.trim();
+                s.eq_ignore_ascii_case("trjitt")
+                    || s.eq_ignore_ascii_case("trjitt-sem")
+                    || s.eq_ignore_ascii_case("trjitt_sem")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// `true` when `SBPF_JIT_BACKEND=trjitt-sem` (execute formal Lean `Trjitt.Sbpf.runFuel`
+/// directly instead of native JIT machine code).
+pub fn semantics_mode_by_env() -> bool {
+    static SEM: OnceLock<bool> = OnceLock::new();
+    *SEM.get_or_init(|| {
+        std::env::var("SBPF_JIT_BACKEND")
+            .map(|v| {
+                let s = v.trim();
+                s.eq_ignore_ascii_case("trjitt-sem") || s.eq_ignore_ascii_case("trjitt_sem")
+            })
             .unwrap_or(false)
     })
 }
@@ -141,11 +290,21 @@ unsafe fn sym<T: Copy>(handle: *mut c_void, name: &str, path: &str) -> T {
     std::mem::transmute_copy::<*mut c_void, T>(&p)
 }
 
+unsafe fn opt_sym<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
+    let cname = CString::new(name).unwrap();
+    let p = libc::dlsym(handle, cname.as_ptr());
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy::<*mut c_void, T>(&p))
+    }
+}
+
 fn lib() -> &'static TrjittLib {
     LIB.get_or_init(|| {
         let path = std::env::var("TRJITT_LIB").unwrap_or_else(|_| {
             panic!(
-                "SBPF_JIT_BACKEND=trjitt requires TRJITT_LIB to name trjitt's \
+                "SBPF_JIT_BACKEND=trjitt/trjitt-sem requires TRJITT_LIB to name trjitt's \
                  libleansvm_jit shared library"
             )
         });
@@ -171,9 +330,11 @@ fn lib() -> &'static TrjittLib {
                 );
             }
             TrjittLib {
-                compile: sym(handle, "trjitt_host_compile", &path),
+                compile_with_registries: sym(handle, "trjitt_host_compile_with_registries", &path),
                 code_len: sym(handle, "trjitt_host_code_len", &path),
+                code_ptr: sym(handle, "trjitt_host_code_ptr", &path),
                 exec: sym(handle, "trjitt_host_exec", &path),
+                exec_semantics: opt_sym(handle, "trjitt_host_exec_semantics"),
                 free: sym(handle, "trjitt_host_free", &path),
             }
         }
@@ -192,12 +353,12 @@ fn map_version(ver: SBPFVersion) -> Option<u32> {
     }
 }
 
-/// A program compiled by trjitt to host machine code.
+/// A program compiled by trjitt to host machine code (or prepared for formal `Sbpf.runFuel`).
 pub struct TrjittJitProgram {
     prog: *mut TrjittHostProgram,
+    code_ptr: *const u8,
     code_len: usize,
-    /// Slots prepended by [`rebase_for_callx`]: trjitt's pcs are the executable's plus this.
-    pc_shift: u64,
+    is_semantics: bool,
 }
 
 // SAFETY: the compiled program is immutable after compilation and `trjitt_host_exec` only
@@ -220,121 +381,54 @@ impl std::fmt::Debug for TrjittJitProgram {
     }
 }
 
-/// Rewrite SBPFv0..v2 `call imm` instructions into trjitt's encoding.
-///
-/// In v0..v2 the interpreter resolves `call imm` at run time: a key registered in the loader
-/// is a syscall, otherwise a key registered in the executable's function registry is an
-/// internal call to that pc, otherwise the instruction is unsupported. trjitt decodes
-/// `src = 0` as a syscall by hash and `src = 1` as a pc-relative internal call, so every
-/// function-registry key that is not also a syscall becomes `src = 1, imm = target - pc - 1`.
-/// Syscalls and unresolved keys stay `src = 0` (trjitt then calls the syscall trampoline,
-/// which reports unresolved keys as [`EbpfError::UnsupportedInstruction`]).
-fn translate_text<C: ContextObject>(executable: &Executable<C>, text: &[u8]) -> Vec<u8> {
-    let mut out = text.to_vec();
-    let ver = executable.get_sbpf_version();
-    if ver.static_syscalls() {
-        return out;
+/// Collect sorted flat `u32` registry tables for verified Lean `v0..v2` `CALL_IMM` resolution
+/// (`Trjitt.LegacyRegistry.resolveLegacyCalls`). Returns empty zero-alloc vecs on `v3`/`v4`
+/// (`static_syscalls`). Raw `.text` bytes are never cloned or mutated in Rust.
+fn collect_legacy_registries<C: ContextObject>(executable: &Executable<C>) -> (Vec<u32>, Vec<u32>) {
+    if executable.get_sbpf_version().static_syscalls() {
+        return (Vec::new(), Vec::new());
     }
-    let loader = executable.get_loader().get_function_registry();
-    let functions = executable.get_function_registry();
-    let slots = text.len() / ebpf::INSN_SIZE;
-    let mut pc = 0usize;
-    while pc < slots {
-        let off = pc * ebpf::INSN_SIZE;
-        let opc = out[off];
-        if opc == ebpf::CALL_IMM {
-            let key = u32::from_le_bytes(out[off + 4..off + 8].try_into().unwrap());
-            if loader.lookup_by_key(key).is_some() {
-                out[off + 1] &= 0x0f;
-            } else if let Some((_, target)) = functions.lookup_by_key(key) {
-                let rel = target as i64 - pc as i64 - 1;
-                if let Ok(rel) = i32::try_from(rel) {
-                    out[off + 1] = (out[off + 1] & 0x0f) | 0x10;
-                    out[off + 4..off + 8].copy_from_slice(&rel.to_le_bytes());
-                }
-            } else {
-                out[off + 1] &= 0x0f;
-            }
-        }
-        pc += if opc == ebpf::LD_DW_IMM && !ver.disable_lddw() {
-            2
-        } else {
-            1
-        };
+    let mut syscall_keys: Vec<u32> = executable
+        .get_loader()
+        .get_function_registry()
+        .keys()
+        .collect();
+    syscall_keys.sort_unstable();
+
+    let mut func_pairs: Vec<(u32, u32)> = executable
+        .get_function_registry()
+        .iter()
+        .filter_map(|(key, (_, target_pc))| u32::try_from(target_pc).ok().map(|pc| (key, pc)))
+        .collect();
+    func_pairs.sort_unstable_by_key(|&(k, _)| k);
+    let mut func_keys_and_pcs = Vec::with_capacity(func_pairs.len() * 2);
+    for (key, target_pc) in func_pairs {
+        func_keys_and_pcs.push(key);
+        func_keys_and_pcs.push(target_pc);
     }
-    out
+    (syscall_keys, func_keys_and_pcs)
 }
 
-/// Re-base `text` so trjitt's `callx` arithmetic lands on the right instruction.
+/// Fill the four flat region slots of `ctx` and the optional multi-region `ext_regions` table
+/// from `mapping`. Returns `true` iff any mapped region is a pending read-only COW region
+/// (`!writable && access_violation_handler_payload.is_some()`).
 ///
-/// trjitt resolves `callx` as pc `(vaddr - MM_BYTECODE_START) / 8`, i.e. it assumes `.text`
-/// starts exactly at `MM_BYTECODE_START`; the interpreter uses `(vaddr - text_vaddr) / 8`.
-/// ELF programs place `.text` after the headers (`text_vaddr = MM_BYTECODE_START + 0x120` is
-/// typical), so for programs that contain `callx` the text handed to trjitt is prefixed with
-/// `k = (text_vaddr - MM_BYTECODE_START) / 8` slots that make every `callx` into
-/// `[MM_BYTECODE_START, text_vaddr)` end in `CallOutsideTextSegment`, as in the interpreter:
-/// slot 0 `mov64 r0, 0`, slot 1 `callx r0` (rejected: target below `MM_BYTECODE_START`),
-/// slots 2.. `ja` back to slot 0.
+/// Unique non-COW regions aligned at their canonical 4 GiB slot bases populate the fast flat
+/// slots (`rodata`, `stack`, `heap`, `input`). Any non-contiguous subregions (`direct_mapping`),
+/// slots >= 5, non-base regions, or pending read-only COW regions are marshaled into
+/// `ext_regions` without collapsing `>= MM_INPUT_START` into a single buffer.
 ///
-/// Residual difference, only on that always-failing path: trjitt charges the one to three
-/// padding instructions it executes before failing, the interpreter charges none.
-/// Programs without `callx` are passed unchanged. A program with `callx` whose text offset is
-/// not a multiple of 8, is a single slot, or exceeds the reach of `ja` cannot be re-based and
-/// is not compiled.
-fn rebase_for_callx<C: ContextObject>(
-    executable: &Executable<C>,
-    text_vaddr: u64,
-    text: Vec<u8>,
-) -> Result<(Vec<u8>, usize), EbpfError> {
-    let ver = executable.get_sbpf_version();
-    let slots = text.len() / ebpf::INSN_SIZE;
-    let mut has_callx = false;
-    let mut pc = 0usize;
-    while pc < slots {
-        let opc = text[pc * ebpf::INSN_SIZE];
-        has_callx |= opc == ebpf::CALL_REG;
-        pc += if opc == ebpf::LD_DW_IMM && !ver.disable_lddw() {
-            2
-        } else {
-            1
-        };
-    }
-    let offset = text_vaddr.wrapping_sub(ebpf::MM_BYTECODE_START);
-    if !has_callx || offset == 0 {
-        return Ok((text, 0));
-    }
-    if text_vaddr < ebpf::MM_BYTECODE_START
-        || offset % ebpf::INSN_SIZE as u64 != 0
-        || offset == ebpf::INSN_SIZE as u64
-        || offset / ebpf::INSN_SIZE as u64 > i16::MAX as u64
-    {
-        eprintln!(
-            "trjitt backend: cannot re-base callx for .text at {:#x}",
-            text_vaddr
-        );
-        return Err(EbpfError::JitNotCompiled);
-    }
-    let k = (offset / ebpf::INSN_SIZE as u64) as usize;
-    let mut out = Vec::with_capacity(k * ebpf::INSN_SIZE + text.len());
-    out.extend_from_slice(&[ebpf::MOV64_IMM, 0, 0, 0, 0, 0, 0, 0]);
-    // `callx r0` in every version's encoding: dst, src and imm all name r0.
-    out.extend_from_slice(&[ebpf::CALL_REG, 0, 0, 0, 0, 0, 0, 0]);
-    for j in 2..k {
-        let off = -((j + 1) as i16);
-        let off = off.to_le_bytes();
-        out.extend_from_slice(&[ebpf::JA, 0, off[0], off[1], 0, 0, 0, 0]);
-    }
-    out.extend_from_slice(&text);
-    Ok((out, k))
-}
-
-/// Fill the four flat region slots of `ctx` from `mapping`; `Err(index)` names the first region
-/// the native context cannot express.
+/// Note on `solana-sbpf` COW semantics (`MemoryMapping::map_fast`): a region whose `HostBuffer`
+/// is already `Mutable` permits direct stores without invoking the `access_violation_handler`
+/// even when `access_violation_handler_payload.is_some()` (e.g. writable `direct_mapping`
+/// accounts and post-COW redirected accounts), so `EXT_REGION_WRITABLE` depends strictly on
+/// `hb.is_mutable()`.
 fn fill_regions(
     ctx: &mut TrjittNativeCtx,
+    ext_regions: &mut ExtRegionsBuf,
     mapping: &MemoryMapping,
     lower_rodata: bool,
-) -> Result<(), usize> {
+) -> bool {
     ctx.rodata_ptr = std::ptr::null_mut();
     ctx.rodata_len = 0;
     ctx.stack_ptr = std::ptr::null_mut();
@@ -354,13 +448,25 @@ fn fill_regions(
     } else {
         ebpf::MM_BYTECODE_START
     };
-    let mut seen = [false; 5];
-    for (i, r) in mapping.get_regions().iter().enumerate() {
+    ext_regions.clear();
+
+    let regions = mapping.get_regions();
+    let mut slot_counts = [0usize; 5];
+    for r in regions {
         if r.is_empty() {
             continue;
         }
-        if r.access_violation_handler_payload.is_some() {
-            return Err(i);
+        let slot = (r.vm_addr_range().start >> ebpf::VIRTUAL_ADDRESS_BITS) as usize;
+        if slot < slot_counts.len() {
+            slot_counts[slot] += 1;
+        }
+    }
+
+    let ro_slot = if lower_rodata { 0 } else { 1 };
+    let mut has_cow = false;
+    for (i, r) in regions.iter().enumerate() {
+        if r.is_empty() {
+            continue;
         }
         let start = r.vm_addr_range().start;
         let slot = (start >> ebpf::VIRTUAL_ADDRESS_BITS) as usize;
@@ -368,60 +474,111 @@ fn fill_regions(
         let ptr = hb.ptr().cast::<u8>() as *mut u8;
         let len = r.len() as u64;
         let writable = hb.is_mutable();
-        let ro_slot = if lower_rodata { 0 } else { 1 };
-        if slot >= seen.len() || seen[slot] {
-            return Err(i);
+        let is_cow_pending = !writable && r.access_violation_handler_payload.is_some();
+        if is_cow_pending {
+            has_cow = true;
         }
-        seen[slot] = true;
-        if slot == ro_slot {
-            if writable || (lower_rodata && start != ebpf::MM_RODATA_START) {
-                return Err(i);
-            }
+
+        let fits_flat = slot < slot_counts.len() && slot_counts[slot] == 1 && !is_cow_pending;
+        if fits_flat && slot == ro_slot && !writable && (!lower_rodata || start == ebpf::MM_RODATA_START) {
             ctx.rodata_ptr = ptr;
             ctx.rodata_len = len;
             ctx.rodata_vaddr = start;
             continue;
         }
-        let (base, p, l, wp, wl) = match slot {
-            2 => (
-                ebpf::MM_STACK_START,
-                &mut ctx.stack_ptr,
-                &mut ctx.stack_len,
-                &mut ctx.stack_wptr,
-                &mut ctx.stack_wlen,
-            ),
-            3 => (
-                ebpf::MM_HEAP_START,
-                &mut ctx.heap_ptr,
-                &mut ctx.heap_len,
-                &mut ctx.heap_wptr,
-                &mut ctx.heap_wlen,
-            ),
-            4 => (
-                ebpf::MM_INPUT_START,
-                &mut ctx.input_ptr,
-                &mut ctx.input_len,
-                &mut ctx.input_wptr,
-                &mut ctx.input_wlen,
-            ),
-            _ => return Err(i),
-        };
-        // One region per 4 GiB slot, starting at the slot base (trjitt's region model).
-        if start != base || len > 1u64 << ebpf::VIRTUAL_ADDRESS_BITS {
-            return Err(i);
+        if fits_flat && len <= (1u64 << ebpf::VIRTUAL_ADDRESS_BITS) {
+            let flat_target = match slot {
+                2 if start == ebpf::MM_STACK_START => Some((
+                    &mut ctx.stack_ptr,
+                    &mut ctx.stack_len,
+                    &mut ctx.stack_wptr,
+                    &mut ctx.stack_wlen,
+                )),
+                3 if start == ebpf::MM_HEAP_START => Some((
+                    &mut ctx.heap_ptr,
+                    &mut ctx.heap_len,
+                    &mut ctx.heap_wptr,
+                    &mut ctx.heap_wlen,
+                )),
+                4 if start == ebpf::MM_INPUT_START => Some((
+                    &mut ctx.input_ptr,
+                    &mut ctx.input_len,
+                    &mut ctx.input_wptr,
+                    &mut ctx.input_wlen,
+                )),
+                _ => None,
+            };
+            if let Some((p, l, wp, wl)) = flat_target {
+                *p = ptr;
+                *l = len;
+                *wp = ptr;
+                *wl = if writable { len } else { 0 };
+                continue;
+            }
         }
-        *p = ptr;
-        *l = len;
-        *wp = ptr;
-        *wl = if writable { len } else { 0 };
+
+        // Single-slot pending-COW region at canonical base: expose read-only flat view
+        // (`*_wlen = 0`) so reads take the fast path while stores trap through the COW/ext path.
+        if slot < slot_counts.len()
+            && slot_counts[slot] == 1
+            && is_cow_pending
+            && len <= (1u64 << ebpf::VIRTUAL_ADDRESS_BITS)
+        {
+            match slot {
+                2 if start == ebpf::MM_STACK_START => {
+                    ctx.stack_ptr = ptr;
+                    ctx.stack_len = len;
+                    ctx.stack_wptr = ptr;
+                    ctx.stack_wlen = 0;
+                }
+                3 if start == ebpf::MM_HEAP_START => {
+                    ctx.heap_ptr = ptr;
+                    ctx.heap_len = len;
+                    ctx.heap_wptr = ptr;
+                    ctx.heap_wlen = 0;
+                }
+                4 if start == ebpf::MM_INPUT_START => {
+                    ctx.input_ptr = ptr;
+                    ctx.input_len = len;
+                    ctx.input_wptr = ptr;
+                    ctx.input_wlen = 0;
+                }
+                _ => {}
+            }
+        }
+
+        let mut flags = 0u32;
+        if writable {
+            flags |= EXT_REGION_WRITABLE;
+        } else if is_cow_pending {
+            flags |= EXT_REGION_COW;
+        }
+        ext_regions.push(TrjittExtRegion {
+            vm_addr: start,
+            len,
+            host_ptr: ptr,
+            flags,
+            region_index: i as u32,
+        });
     }
-    Ok(())
+
+    let slice = ext_regions.as_slice();
+    ctx.ext_regions_ptr = if slice.is_empty() {
+        std::ptr::null()
+    } else {
+        slice.as_ptr()
+    };
+    ctx.ext_regions_count = slice.len() as u64;
+    has_cow
 }
 
 struct TrampolineState<'a, 'b, C: ContextObject> {
     vm: &'a mut EbpfVm<'b, C>,
     lower_rodata: bool,
-    /// Error the trampoline decided (unresolved syscall, inexpressible remapping).
+    has_cow: bool,
+    mapping_version: (u64, u64),
+    ext_regions: ExtRegionsBuf,
+    /// Error the trampoline decided (unresolved syscall).
     pending: Option<EbpfError>,
 }
 
@@ -429,6 +586,46 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject>(ctx_ptr: *mut TrjittNa
     let ctx = &mut *ctx_ptr;
     let state = &mut *ctx.user_data.cast::<TrampolineState<'_, '_, C>>();
     let vm = &mut *state.vm;
+    // Pending copy-on-write / access-violation handler dispatch (signaled by non-zero
+    // `fault_kind` from `trjitt-sem`; normal syscalls always enter with `FAULT_NONE`).
+    if ctx.fault_kind == FAULT_STORE_AV || ctx.fault_kind == FAULT_LOAD_AV {
+        let access_type = if ctx.fault_kind == FAULT_STORE_AV {
+            AccessType::Store
+        } else {
+            AccessType::Load
+        };
+        let due = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
+        vm.context().consume(due);
+        vm.due_insn_count = 0;
+        let res = crate::memory_region::map_with_access_violation_handler(
+            vm.context(),
+            access_type,
+            ctx.fault_vaddr,
+            ctx.fault_len as u64,
+        );
+        vm.previous_instruction_meter = vm.context().get_remaining();
+        ctx.cu = vm.previous_instruction_meter as i64;
+        let new_ver = vm.memory().version();
+        if new_ver != state.mapping_version {
+            state.has_cow =
+                fill_regions(ctx, &mut state.ext_regions, vm.memory(), state.lower_rodata);
+            state.mapping_version = new_ver;
+        }
+        return match res {
+            StableResult::Ok(_) => {
+                ctx.fault_vaddr = 0;
+                ctx.fault_len = 0;
+                ctx.fault_kind = FAULT_NONE;
+                ctx.exit_code = EXIT_OK;
+                0
+            }
+            StableResult::Err(err) => {
+                state.pending = Some(err);
+                ctx.exit_code = EXIT_ACCESS_VIOLATION;
+                EXIT_ACCESS_VIOLATION as i64
+            }
+        };
+    }
     let Some((_, (function, _))) = vm
         .loader
         .get_function_registry()
@@ -444,10 +641,12 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject>(ctx_ptr: *mut TrjittNa
     vm.invoke_function(function);
     vm.due_insn_count = 0;
     ctx.cu = vm.previous_instruction_meter as i64;
-    if let Err(index) = fill_regions(ctx, vm.memory(), state.lower_rodata) {
-        state.pending = Some(EbpfError::InvalidMemoryRegion(index));
-        ctx.exit_code = EXIT_SYSCALL_ABORT;
-        return EXIT_SYSCALL_ABORT as i64;
+    // O(1) epoch check: skip rescanning all memory regions unless the syscall mutated the mapping
+    // (0 region walks on all non-COW and non-mutating syscalls).
+    let new_ver = vm.memory().version();
+    if new_ver != state.mapping_version {
+        state.has_cow = fill_regions(ctx, &mut state.ext_regions, vm.memory(), state.lower_rodata);
+        state.mapping_version = new_ver;
     }
     match &vm.program_result {
         ProgramResult::Ok(value) => {
@@ -462,45 +661,101 @@ unsafe extern "C" fn syscall_trampoline<C: ContextObject>(ctx_ptr: *mut TrjittNa
 }
 
 impl TrjittJitProgram {
-    /// Compile `executable` with trjitt (verify, optimize, emit host machine code).
+    /// Compile `executable` with trjitt (or prepare formal `Sbpf.runFuel` when
+    /// `SBPF_JIT_BACKEND=trjitt-sem`).
     pub fn compile<C: ContextObject>(executable: &Executable<C>) -> Result<Self, EbpfError> {
+        let flags = if semantics_mode_by_env() {
+            HOST_FLAG_EXEC_SEMANTICS
+        } else {
+            0
+        };
+        Self::compile_with_flags(executable, flags)
+    }
+
+    /// Explicitly prepare `executable` for direct execution through formal Lean
+    /// `Trjitt.Sbpf.runFuel` (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`).
+    pub fn compile_semantics<C: ContextObject>(
+        executable: &Executable<C>,
+    ) -> Result<Self, EbpfError> {
+        Self::compile_with_flags(executable, HOST_FLAG_EXEC_SEMANTICS)
+    }
+
+    fn compile_with_flags<C: ContextObject>(
+        executable: &Executable<C>,
+        flags: u32,
+    ) -> Result<Self, EbpfError> {
         let lib = lib();
+        let is_semantics = (flags & HOST_FLAG_EXEC_SEMANTICS) != 0;
+        if is_semantics && lib.exec_semantics.is_none() {
+            panic!(
+                "SBPF_JIT_BACKEND=trjitt-sem requires `trjitt_host_exec_semantics` in TRJITT_LIB \
+                 (rebuild `libleansvm_jit` with Trjitt.ExecSemHost)"
+            );
+        }
         let ver =
             map_version(executable.get_sbpf_version()).ok_or(EbpfError::UnsupportedInstruction)?;
         let config = executable.get_config();
-        if config.max_call_depth != TRJITT_MAX_CALL_DEPTH
-            || config.stack_frame_size != TRJITT_STACK_FRAME_SIZE
-        {
-            eprintln!(
-                "trjitt backend: unsupported config max_call_depth={} stack_frame_size={} \
-                 (trjitt code is built for {} x {})",
-                config.max_call_depth,
-                config.stack_frame_size,
-                TRJITT_MAX_CALL_DEPTH,
-                TRJITT_STACK_FRAME_SIZE
-            );
-            return Err(EbpfError::JitNotCompiled);
-        }
         let (text_vaddr, text) = executable.get_text_bytes();
-        let text = translate_text(executable, text);
-        let (text, pad_slots) = rebase_for_callx(executable, text_vaddr, text)?;
-        let entry_pc = (executable.get_entrypoint_instruction_offset() + pad_slots) as u64;
+        let (syscall_keys, func_keys_and_pcs) = collect_legacy_registries(executable);
+        let entry_pc = executable.get_entrypoint_instruction_offset() as u64;
+        // solana-sbpf v0.28 removed runtime stack frame guard gaps (Config has no
+        // `enable_stack_frame_gaps` field; `interpreter.rs` always bumps `r10` by
+        // `config.stack_frame_size` on fixed-frame versions and allocates `stack_frame_size *
+        // max_call_depth` contiguous bytes).
+        let host_cfg = TrjittHostConfig {
+            text_vaddr,
+            max_call_depth: u32::try_from(config.max_call_depth)
+                .map_err(|_| EbpfError::JitNotCompiled)?,
+            stack_frame_size: u32::try_from(config.stack_frame_size)
+                .map_err(|_| EbpfError::JitNotCompiled)?,
+            enable_stack_frame_gaps: 0,
+            flags,
+            reserved: 0,
+        };
+        let sys_ptr = if syscall_keys.is_empty() {
+            std::ptr::null()
+        } else {
+            syscall_keys.as_ptr()
+        };
+        let func_ptr = if func_keys_and_pcs.is_empty() {
+            std::ptr::null()
+        } else {
+            func_keys_and_pcs.as_ptr()
+        };
         let mut prog: *mut TrjittHostProgram = std::ptr::null_mut();
-        // SAFETY: `text` outlives the call; `prog` is an out-parameter.
-        let status =
-            unsafe { (lib.compile)(text.as_ptr(), text.len() as u64, entry_pc, ver, &mut prog) };
+        // SAFETY: `text`, `host_cfg`, `syscall_keys`, and `func_keys_and_pcs` outlive the call;
+        // `prog` is an out-parameter. Raw `.text` is passed un-mutated into verified Lean.
+        let status = unsafe {
+            (lib.compile_with_registries)(
+                text.as_ptr(),
+                text.len() as u64,
+                entry_pc,
+                ver,
+                &host_cfg,
+                sys_ptr,
+                syscall_keys.len() as u64,
+                func_ptr,
+                (func_keys_and_pcs.len() / 2) as u64,
+                &mut prog,
+            )
+        };
         if status != 0 || prog.is_null() {
-            eprintln!("trjitt backend: trjitt_host_compile returned {}", status);
+            eprintln!(
+                "trjitt backend: trjitt_host_compile_with_registries returned {}",
+                status
+            );
             return Err(match status {
                 -7..=-2 => EbpfError::UnsupportedInstruction,
                 _ => EbpfError::JitNotCompiled,
             });
         }
         let code_len = unsafe { (lib.code_len)(prog) } as usize;
+        let code_ptr = unsafe { (lib.code_ptr)(prog) };
         Ok(Self {
             prog,
+            code_ptr,
             code_len,
-            pc_shift: pad_slots as u64,
+            is_semantics,
         })
     }
 
@@ -509,9 +764,14 @@ impl TrjittJitProgram {
         self.code_len
     }
 
-    /// The emitted machine code is owned by the trjitt library; it is not exposed.
+    /// Read-only slice of the emitted host machine code bytes.
     pub fn machine_code_bytes(&self) -> &[u8] {
-        &[]
+        if self.code_ptr.is_null() || self.code_len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.code_ptr` is mapped RX for `self.code_len` bytes until `Drop`.
+            unsafe { std::slice::from_raw_parts(self.code_ptr, self.code_len) }
+        }
     }
 
     /// Bytes of host machine code retained by this program.
@@ -551,39 +811,61 @@ impl TrjittJitProgram {
             heap_wlen: 0,
             input_wptr: std::ptr::null_mut(),
             input_wlen: 0,
+            fault_vaddr: 0,
+            fault_len: 0,
+            fault_kind: FAULT_NONE,
+            ext_regions_ptr: std::ptr::null(),
+            ext_regions_count: 0,
         };
         ctx.regs.copy_from_slice(&registers[0..11]);
-        if let Err(index) = fill_regions(&mut ctx, vm.memory(), lower_rodata) {
-            vm.registers[11] = UNKNOWN_PC;
-            vm.due_insn_count = 0;
-            vm.program_result = ProgramResult::Err(EbpfError::InvalidMemoryRegion(index));
-            return;
-        }
+        let mapping_version = vm.memory().version();
         let mut state = TrampolineState {
             vm,
             lower_rodata,
+            has_cow: false,
+            mapping_version,
+            ext_regions: ExtRegionsBuf::new(),
             pending: None,
         };
+        state.has_cow = fill_regions(
+            &mut ctx,
+            &mut state.ext_regions,
+            state.vm.memory(),
+            state.lower_rodata,
+        );
         ctx.user_data = (&raw mut state).cast::<c_void>();
-        // SAFETY: `ctx` points at live host buffers of the mapping for the whole call; the
-        // trampoline only runs while `state` is alive.
-        let rc = unsafe { (lib().exec)(self.prog, &mut ctx) };
-        let TrampolineState { vm, pending, .. } = state;
+        // SAFETY: `ctx` points at live host buffers of the mapping and `state.ext_regions` for
+        // the entire native/semantics call; the trampoline only runs while `state` is alive.
+        let rc = unsafe {
+            if self.is_semantics {
+                let exec_sem = lib()
+                    .exec_semantics
+                    .expect("trjitt-sem: exec_semantics verified at compile time");
+                exec_sem(self.prog, &mut ctx)
+            } else {
+                (lib().exec)(self.prog, &mut ctx)
+            }
+        };
+        let TrampolineState {
+            vm,
+            pending,
+            has_cow: _,
+            ..
+        } = state;
         if rc == -10 {
             panic!("trjitt backend: a guest region or the context lies outside the 47-bit range");
         }
 
         vm.registers[0..11].copy_from_slice(&ctx.regs);
-        // A halt inside the callx re-basing prefix has no pc in the executable.
-        vm.registers[11] = match ctx.halt_pc.checked_sub(self.pc_shift) {
-            Some(pc) if ctx.halt_pc != UNKNOWN_PC => pc,
-            _ => UNKNOWN_PC,
-        };
+        vm.registers[11] = ctx.halt_pc;
         vm.due_insn_count = (vm.previous_instruction_meter as i64 - ctx.cu).max(0) as u64;
         vm.program_result = match ctx.exit_code {
             EXIT_OK => ProgramResult::Ok(ctx.regs[0]),
             EXIT_OOC => ProgramResult::Err(EbpfError::ExceededMaxInstructions),
-            EXIT_DIV => ProgramResult::Err(EbpfError::DivideByZero),
+            EXIT_DIV => match ctx.fault_kind {
+                FAULT_DIV_OVERFLOW => ProgramResult::Err(EbpfError::DivideOverflow),
+                FAULT_DIV_BY_ZERO | _ => ProgramResult::Err(EbpfError::DivideByZero),
+            },
             EXIT_ACCESS_VIOLATION => {
                 // The interpreter reaches an access violation through the mapping's second
                 // attempt, which settles the due instructions into the context object.
@@ -591,15 +873,41 @@ impl TrjittJitProgram {
                 vm.context().consume(due);
                 vm.previous_instruction_meter = vm.context().get_remaining();
                 vm.due_insn_count = 0;
-                ProgramResult::Err(EbpfError::AccessViolation(
-                    AccessType::Load,
-                    0,
-                    0,
-                    "unknown",
-                ))
+                if let Some(err) = pending {
+                    ProgramResult::Err(err)
+                } else {
+                    let access_type = match ctx.fault_kind {
+                        FAULT_STORE_AV => AccessType::Store,
+                        FAULT_LOAD_AV | FAULT_STACK_GAP_AV | _ => AccessType::Load,
+                    };
+                    if ctx.fault_kind != FAULT_NONE && ctx.fault_len > 0 {
+                        match vm
+                            .memory()
+                            .map(access_type, ctx.fault_vaddr, ctx.fault_len as u64)
+                        {
+                            StableResult::Err(err) => ProgramResult::Err(err),
+                            StableResult::Ok(_) => ProgramResult::Err(EbpfError::AccessViolation(
+                                access_type,
+                                ctx.fault_vaddr,
+                                ctx.fault_len as u64,
+                                "unknown",
+                            )),
+                        }
+                    } else {
+                        ProgramResult::Err(EbpfError::AccessViolation(
+                            access_type,
+                            ctx.fault_vaddr,
+                            ctx.fault_len as u64,
+                            "unknown",
+                        ))
+                    }
+                }
             }
             EXIT_CALL_DEPTH => ProgramResult::Err(EbpfError::CallDepthExceeded),
-            EXIT_INVALID_CALL => ProgramResult::Err(EbpfError::CallOutsideTextSegment),
+            EXIT_INVALID_CALL => match ctx.fault_kind {
+                FAULT_UNSUPPORTED_INSN => ProgramResult::Err(EbpfError::UnsupportedInstruction),
+                _ => ProgramResult::Err(EbpfError::CallOutsideTextSegment),
+            },
             EXIT_OVERRUN => ProgramResult::Err(EbpfError::ExecutionOverrun),
             EXIT_SYSCALL_ABORT => match pending {
                 Some(err) => ProgramResult::Err(err),
@@ -608,5 +916,230 @@ impl TrjittJitProgram {
             },
             other => panic!("trjitt backend: unknown native exit code {}", other),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{memory_region::MemoryRegion, vm::Config};
+
+    fn zeroed_ctx() -> TrjittNativeCtx {
+        TrjittNativeCtx {
+            regs: [0; 11],
+            cu: 0,
+            exit_code: 0,
+            syscall_id: 0,
+            rodata_ptr: std::ptr::null_mut(),
+            rodata_len: 0,
+            stack_ptr: std::ptr::null_mut(),
+            stack_len: 0,
+            heap_ptr: std::ptr::null_mut(),
+            heap_len: 0,
+            input_ptr: std::ptr::null_mut(),
+            input_len: 0,
+            rodata_vaddr: 0,
+            syscall_trampoline: None,
+            user_data: std::ptr::null_mut(),
+            halt_pc: UNKNOWN_PC,
+            stack_wptr: std::ptr::null_mut(),
+            stack_wlen: 0,
+            heap_wptr: std::ptr::null_mut(),
+            heap_wlen: 0,
+            input_wptr: std::ptr::null_mut(),
+            input_wlen: 0,
+            fault_vaddr: 0,
+            fault_len: 0,
+            fault_kind: FAULT_NONE,
+            ext_regions_ptr: std::ptr::null(),
+            ext_regions_count: 0,
+        }
+    }
+
+    #[test]
+    fn ext_regions_buf_inline_and_spill() {
+        let mut buf = ExtRegionsBuf::new();
+        assert!(buf.as_slice().is_empty());
+        assert_eq!(buf.spill.capacity(), 0);
+
+        for i in 0..EXT_INLINE_CAP {
+            buf.push(TrjittExtRegion {
+                vm_addr: ebpf::MM_INPUT_START + (i as u64) * 64,
+                len: 64,
+                host_ptr: std::ptr::null_mut(),
+                flags: EXT_REGION_WRITABLE,
+                region_index: i as u32,
+            });
+        }
+        assert_eq!(buf.as_slice().len(), EXT_INLINE_CAP);
+        assert_eq!(buf.spill.capacity(), 0, "must not heap-allocate for <= 32 regions");
+
+        // 33rd region triggers spill cleanly while preserving earlier entries.
+        buf.push(TrjittExtRegion {
+            vm_addr: ebpf::MM_INPUT_START + (EXT_INLINE_CAP as u64) * 64,
+            len: 64,
+            host_ptr: std::ptr::null_mut(),
+            flags: EXT_REGION_COW,
+            region_index: EXT_INLINE_CAP as u32,
+        });
+        assert_eq!(buf.as_slice().len(), EXT_INLINE_CAP + 1);
+        assert_eq!(buf.as_slice()[0].region_index, 0);
+        assert_eq!(buf.as_slice()[EXT_INLINE_CAP].flags, EXT_REGION_COW);
+
+        // Reuse after clear uses inline storage again.
+        buf.clear();
+        assert!(buf.as_slice().is_empty());
+        buf.push(TrjittExtRegion {
+            vm_addr: ebpf::MM_INPUT_START,
+            len: 16,
+            host_ptr: std::ptr::null_mut(),
+            flags: EXT_REGION_WRITABLE,
+            region_index: 7,
+        });
+        assert_eq!(buf.as_slice().len(), 1);
+        assert_eq!(buf.as_slice()[0].region_index, 7);
+    }
+
+    #[test]
+    fn fill_regions_direct_mapping_writable_payload_and_ro_cow() {
+        let ro = [1u8; 64];
+        let mut stack = [0u8; 4096];
+        let mut heap = [0u8; 1024];
+        let hdr = [0u8; 80];
+        let mut accts: Vec<Vec<u8>> = (0..10).map(|i| vec![i as u8; 128]).collect();
+        let cfg = Config {
+            aligned_memory_mapping: false,
+            ..Config::default()
+        };
+
+        // Case 1: 10 writable direct_mapping accounts WITH access_violation_handler_payload = Some(i)
+        // (exact layout of `bench_direct_mapping_10x1mb` when `accounts_ro = false`).
+        let mut regions_rw = vec![
+            MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START),
+            MemoryRegion::new(&raw mut stack[..], ebpf::MM_STACK_START),
+            MemoryRegion::new(&raw mut heap[..], ebpf::MM_HEAP_START),
+            MemoryRegion::new(&raw const hdr[..], ebpf::MM_INPUT_START),
+        ];
+        let mut cursor = ebpf::MM_INPUT_START + hdr.len() as u64;
+        for (i, acct) in accts.iter_mut().enumerate() {
+            let mut r = MemoryRegion::new(&raw mut acct[..], cursor);
+            r.access_violation_handler_payload = Some(i as u16);
+            regions_rw.push(r);
+            cursor += acct.len() as u64;
+        }
+        let mapping_rw = unsafe { MemoryMapping::new(regions_rw, &cfg, SBPFVersion::V3).unwrap() };
+        let mut ctx = zeroed_ctx();
+        let mut ext = ExtRegionsBuf::new();
+        let has_cow = fill_regions(&mut ctx, &mut ext, &mapping_rw, true);
+        assert!(!has_cow, "already-writable accounts must not be marked pending COW");
+        assert_eq!(ext.spill.capacity(), 0, "11 ext regions must stay on stack");
+        assert_eq!(ctx.rodata_len, ro.len() as u64);
+        assert_eq!(ctx.stack_wlen, stack.len() as u64);
+        assert_eq!(ctx.heap_wlen, heap.len() as u64);
+        assert_eq!(ctx.input_len, 0);
+        assert_eq!(ctx.ext_regions_count, 11);
+        let slice = ext.as_slice();
+        assert_eq!(slice[0].flags, 0, "input header is read-only");
+        for entry in &slice[1..] {
+            assert_eq!(
+                entry.flags & EXT_REGION_WRITABLE,
+                EXT_REGION_WRITABLE,
+                "writable direct_mapping account must expose EXT_REGION_WRITABLE"
+            );
+            assert_eq!(entry.flags & EXT_REGION_COW, 0);
+        }
+
+        // Case 2: 10 read-only COW direct_mapping accounts (`accounts_ro = true`).
+        let mut regions_cow = vec![
+            MemoryRegion::new(&raw const ro[..], ebpf::MM_RODATA_START),
+            MemoryRegion::new(&raw mut stack[..], ebpf::MM_STACK_START),
+            MemoryRegion::new(&raw mut heap[..], ebpf::MM_HEAP_START),
+            MemoryRegion::new(&raw const hdr[..], ebpf::MM_INPUT_START),
+        ];
+        cursor = ebpf::MM_INPUT_START + hdr.len() as u64;
+        for (i, acct) in accts.iter().enumerate() {
+            let mut r = MemoryRegion::new(&raw const acct[..], cursor);
+            r.access_violation_handler_payload = Some(i as u16);
+            regions_cow.push(r);
+            cursor += acct.len() as u64;
+        }
+        let mapping_cow = unsafe { MemoryMapping::new(regions_cow, &cfg, SBPFVersion::V3).unwrap() };
+        let has_cow2 = fill_regions(&mut ctx, &mut ext, &mapping_cow, true);
+        assert!(has_cow2, "read-only COW accounts must report has_cow = true");
+        assert_eq!(ctx.ext_regions_count, 11);
+        for entry in &ext.as_slice()[1..] {
+            assert_eq!(entry.flags & EXT_REGION_WRITABLE, 0);
+            assert_eq!(entry.flags & EXT_REGION_COW, EXT_REGION_COW);
+        }
+    }
+
+    #[test]
+    fn collect_legacy_registries_v0_and_v3() {
+        use crate::{
+            program::{BuiltinProgram, FunctionRegistry},
+            test_utils::TestContextObject,
+        };
+        use std::sync::Arc;
+
+        fn dummy_sys(
+            _vm: crate::vm::EncryptedHostAddressToEbpfVm<TestContextObject>,
+            _a: u64,
+            _b: u64,
+            _c: u64,
+            _d: u64,
+            _e: u64,
+        ) {
+        }
+        fn dummy_cg(_jit: &mut crate::program::JitCompiler<TestContextObject>) {}
+
+        let mut loader = BuiltinProgram::<TestContextObject>::new_loader(Config::default());
+        loader
+            .register_function("sol_log_", (dummy_sys, dummy_cg))
+            .unwrap();
+        loader
+            .register_function("abort", (dummy_sys, dummy_cg))
+            .unwrap();
+        let loader = Arc::new(loader);
+
+        let mut fn_reg = FunctionRegistry::default();
+        fn_reg.register_function(0xdead_beef, "fn_b", 12usize).unwrap();
+        fn_reg.register_function(0x0000_0042, "fn_a", 4usize).unwrap();
+        let exit_insn = [ebpf::EXIT, 0, 0, 0, 0, 0, 0, 0];
+
+        // V0: produces sorted flat u32 syscall keys + sorted (key, target_pc) pairs.
+        let exe_v0 = Executable::<TestContextObject>::from_text_bytes(
+            &exit_insn,
+            loader.clone(),
+            SBPFVersion::V0,
+            fn_reg,
+        )
+        .unwrap();
+        let (sys_v0, fn_v0) = collect_legacy_registries(&exe_v0);
+        let mut expected_sys = vec![
+            ebpf::hash_symbol_name(b"sol_log_"),
+            ebpf::hash_symbol_name(b"abort"),
+        ];
+        expected_sys.sort_unstable();
+        assert_eq!(sys_v0, expected_sys);
+        let mut expected_fn = vec![
+            (0x0000_0042u32, 4u32),
+            (ebpf::hash_symbol_name(b"entrypoint"), 0u32),
+            (0xdead_beefu32, 12u32),
+        ];
+        expected_fn.sort_unstable_by_key(|&(k, _)| k);
+        let expected_fn_flat: Vec<u32> = expected_fn.into_iter().flat_map(|(k, p)| [k, p]).collect();
+        assert_eq!(fn_v0, expected_fn_flat);
+
+        // V3: static syscalls -> empty zero-alloc registry tables.
+        let exe_v3 = Executable::<TestContextObject>::from_text_bytes(
+            &exit_insn,
+            loader,
+            SBPFVersion::V3,
+            FunctionRegistry::default(),
+        )
+        .unwrap();
+        let (sys_v3, fn_v3) = collect_legacy_registries(&exe_v3);
+        assert!(sys_v3.is_empty() && sys_v3.capacity() == 0);
+        assert!(fn_v3.is_empty() && fn_v3.capacity() == 0);
     }
 }

@@ -47,6 +47,8 @@ use crate::{
 /// - `agave` (or `legacy` / `stock`): stock `solana-sbpf` x86-64 JIT compiler (`src/jit.rs`).
 /// - `trjitt`: the trjitt verified sBPF JIT (AArch64 / x86-64), loaded at runtime from the
 ///   shared library named by `TRJITT_LIB` (see [`crate::trjitt_jit`]).
+/// - `trjitt-sem`: the trjitt executable formal sBPF semantics (`Trjitt.Sbpf.runFuel`) via
+///   `TRJITT_LIB` (no native codegen; empirically tests the formal specification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JitBackend {
     /// Formally verified `lean-svm-jit` eager x86-64 JIT.
@@ -55,7 +57,7 @@ pub enum JitBackend {
     LeanLazy,
     /// Stock `solana-sbpf` (`src/jit.rs`) x86-64 JIT.
     Agave,
-    /// trjitt verified sBPF JIT, loaded at runtime from `TRJITT_LIB`.
+    /// trjitt verified sBPF JIT (or formal `Sbpf.runFuel` under `trjitt-sem`), loaded from `TRJITT_LIB`.
     Trjitt,
 }
 
@@ -68,7 +70,7 @@ pub fn active_backend() -> JitBackend {
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
             "lazy" | "lean-lazy" | "lean_lazy" | "otf" | "on-the-fly" => JitBackend::LeanLazy,
             "agave" | "legacy" | "stock" | "sbpf" => JitBackend::Agave,
-            "trjitt" => JitBackend::Trjitt,
+            "trjitt" | "trjitt-sem" | "trjitt_sem" => JitBackend::Trjitt,
             _ => JitBackend::Lean,
         },
         Err(_) => JitBackend::Lean,
